@@ -1,12 +1,17 @@
+import { buildBranchAvailability } from './branch-availability';
 import {
   BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import type {
+  CreateMenuItemDto,
   MenuCategoryDto,
   MenuItemDto,
+  NewDrinkDto,
+  ServingDto,
   MenuItemPauseDto,
   ModifierGroupDto,
 } from '@nodedr-restaurant/types';
@@ -28,6 +33,29 @@ const ACTIVE_MODIFIERS = {
 
 @Injectable()
 export class MenuService {
+  /** Every branch of the restaurant and each item's on/off + price per branch (see branch-availability.ts). */
+  async branchAvailability(restaurantId: string) {
+    const branches = await this.prisma.branch.findMany({
+      where: { restaurantId, isActive: true },
+      select: { id: true, name: true },
+      orderBy: { name: 'asc' },
+    });
+    const items = await this.prisma.menuItem.findMany({
+      where: { branchId: { in: branches.map((b) => b.id) } },
+      select: {
+        id: true,
+        branchId: true,
+        name: true,
+        isActive: true,
+        price: true,
+        category: { select: { name: true } },
+      },
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+      take: 5000,
+    });
+    return buildBranchAvailability(branches, items);
+  }
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
@@ -163,6 +191,7 @@ export class MenuService {
         station: true,
         // The POS matches scanned barcodes against this too.
         stockIngredient: { select: { sku: true } },
+        servings: { orderBy: { sortOrder: 'asc' } },
         modifierGroups: {
           include: { modifierGroup: { include: ACTIVE_MODIFIERS } },
         },
@@ -174,6 +203,7 @@ export class MenuService {
     const item = await this.prisma.menuItem.findFirst({
       where: { id, branchId },
       include: {
+        servings: { orderBy: { sortOrder: 'asc' } },
         modifierGroups: {
           include: { modifierGroup: { include: ACTIVE_MODIFIERS } },
         },
@@ -208,8 +238,46 @@ export class MenuService {
     }
   }
 
-  async createItem(branchId: string, dto: MenuItemDto) {
-    const { modifierGroupIds, ...rest } = dto;
+  private async assertItemRelationsInBranch(
+    branchId: string,
+    categoryId?: string,
+    stationId?: string | null,
+  ) {
+    if (
+      categoryId &&
+      !(await this.prisma.menuCategory.findFirst({
+        where: { id: categoryId, branchId },
+        select: { id: true },
+      }))
+    ) {
+      throw new BadRequestException('Category not found in this branch');
+    }
+    if (
+      stationId &&
+      !(await this.prisma.kitchenStation.findFirst({
+        where: { id: stationId, branchId },
+        select: { id: true },
+      }))
+    ) {
+      throw new BadRequestException('Station not found in this branch');
+    }
+  }
+
+  async createItem(branchId: string, dto: CreateMenuItemDto) {
+    const { modifierGroupIds, stock, ...rest } = dto;
+    if (stock) {
+      const found = await this.prisma.ingredient.findFirst({
+        where: { id: stock.ingredientId, branchId },
+        select: { id: true },
+      });
+      if (!found)
+        throw new BadRequestException('Stock item not found in this branch');
+    }
+    await this.assertItemRelationsInBranch(
+      branchId,
+      rest.categoryId,
+      rest.stationId,
+    );
     this.assertWeightedItem(rest);
     await this.assertDefaultCourseInBranch(branchId, rest.defaultCourseId);
     await this.assertModifierGroupsInBranch(branchId, modifierGroupIds);
@@ -217,6 +285,13 @@ export class MenuService {
       data: {
         ...rest,
         branchId,
+        ...(stock
+          ? {
+              inventoryTracking: 'DIRECT' as const,
+              stockIngredientId: stock.ingredientId,
+              stockQuantityPerSale: stock.quantity,
+            }
+          : {}),
         modifierGroups: {
           create: modifierGroupIds.map((modifierGroupId, index) => ({
             modifierGroupId,
@@ -237,6 +312,11 @@ export class MenuService {
     const existing = await this.getItem(branchId, id);
     // Editors may send an entire cached item. Only the pause endpoint changes the pause.
     const { modifierGroupIds, pausedUntil: _pause, ...rest } = dto; // eslint-disable-line @typescript-eslint/no-unused-vars
+    await this.assertItemRelationsInBranch(
+      branchId,
+      rest.categoryId,
+      rest.stationId,
+    );
     this.assertWeightedItem({
       soldByWeight: rest.soldByWeight ?? existing.soldByWeight,
       weightPricePerKg:
@@ -272,6 +352,16 @@ export class MenuService {
             sortOrder: index,
           })),
         });
+      }
+      // The item price is the price of its first size: keep the two equal.
+      if (rest.price !== undefined) {
+        const first = existing.servings[0];
+        if (first) {
+          await tx.menuItemServing.update({
+            where: { id: first.id },
+            data: { price: rest.price },
+          });
+        }
       }
       return tx.menuItem.update({ where: { id }, data: rest });
     });
@@ -342,6 +432,143 @@ export class MenuService {
    * `preview` returns what would change without writing anything. Paid and
    * open bills keep the price they were rung up at (order lines snapshot it).
    */
+  // Replaces the pour sizes. The first size is the default: its price and
+  // quantity become the item's own, so channels without a size picker (QR,
+  // kiosk, older apps) sell that pour.
+  async setServings(
+    branchId: string,
+    id: string,
+    userId: string,
+    servings: ServingDto[],
+  ) {
+    const item = await this.getItem(branchId, id);
+    if (
+      servings.length &&
+      (item.inventoryTracking !== 'DIRECT' || !item.stockIngredientId)
+    ) {
+      throw new BadRequestException('Link a stock item before adding sizes');
+    }
+    if (
+      servings.length &&
+      (item.isCombo || item.soldByWeight || item.halfPrice != null)
+    ) {
+      throw new BadRequestException(
+        'Sizes cannot be combined with half portions, weighing or combos',
+      );
+    }
+    await this.prisma.$transaction(async (tx) => {
+      await tx.menuItemServing.deleteMany({ where: { menuItemId: id } });
+      if (!servings.length) return;
+      await tx.menuItemServing.createMany({
+        data: servings.map((s, sortOrder) => ({
+          ...s,
+          menuItemId: id,
+          sortOrder,
+        })),
+      });
+      await tx.menuItem.update({
+        where: { id },
+        data: {
+          price: servings[0].price,
+          stockQuantityPerSale: servings[0].quantity,
+        },
+      });
+    });
+    await this.audit.record({
+      userId,
+      action: 'menu_item.sizes_changed',
+      entity: 'MenuItem',
+      entityId: id,
+      metadata: { servings },
+    });
+    return this.getItem(branchId, id);
+  }
+
+  async createDrink(branchId: string, userId: string, dto: NewDrinkDto) {
+    const category = await this.prisma.menuCategory.findFirst({
+      where: { id: dto.categoryId, branchId },
+      select: { id: true },
+    });
+    if (!category) throw new BadRequestException('Category not found');
+    const item = await this.prisma.$transaction(async (tx) => {
+      let ingredientId = dto.stockIngredientId;
+      if (ingredientId) {
+        const found = await tx.ingredient.findFirst({
+          where: { id: ingredientId, branchId },
+          select: { unit: true },
+        });
+        if (found?.unit !== 'ML')
+          throw new BadRequestException('Pick a stock item kept in mL');
+        await tx.ingredient.update({
+          where: { id: ingredientId },
+          data: { bottleSize: dto.bottleSize },
+        });
+      } else {
+        const taken = await tx.ingredient.findFirst({
+          where: { branchId, name: dto.name },
+          select: { id: true },
+        });
+        if (taken)
+          throw new BadRequestException(
+            'A stock item with this name already exists. Pick it instead.',
+          );
+        const opening = new Prisma.Decimal(dto.openingBottles).mul(
+          dto.bottleSize,
+        );
+        const created = await tx.ingredient.create({
+          data: {
+            branchId,
+            name: dto.name,
+            unit: 'ML',
+            category: 'Drinks',
+            bottleSize: dto.bottleSize,
+            reorderLevel: new Prisma.Decimal(dto.reorderBottles).mul(
+              dto.bottleSize,
+            ),
+            currentStock: opening,
+          },
+        });
+        ingredientId = created.id;
+        if (opening.gt(0)) {
+          await tx.stockMovement.create({
+            data: {
+              branchId,
+              ingredientId,
+              type: 'ADJUSTMENT',
+              quantity: opening,
+              note: 'Opening stock',
+              createdById: userId,
+            },
+          });
+        }
+      }
+      return tx.menuItem.create({
+        data: {
+          branchId,
+          categoryId: dto.categoryId,
+          name: dto.name,
+          price: dto.servings[0].price,
+          taxRatePercent: dto.taxRatePercent,
+          inventoryTracking: 'DIRECT',
+          stockIngredientId: ingredientId,
+          stockQuantityPerSale: dto.servings[0].quantity,
+          servings: {
+            create: dto.servings.map((s, sortOrder) => ({ ...s, sortOrder })),
+          },
+        },
+        select: { id: true },
+      });
+    });
+    await this.audit.record({
+      userId,
+      action: 'menu_item.drink_created',
+      entity: 'MenuItem',
+      entityId: item.id,
+      metadata: { name: dto.name, sizes: dto.servings.length },
+    });
+    return this.getItem(branchId, item.id);
+  }
+
   async bulkPriceChange(
     branchId: string,
     userId: string,
@@ -355,7 +582,13 @@ export class MenuService {
     const { percent, categoryId, roundToWhole, preview } = input;
     const items = await this.prisma.menuItem.findMany({
       where: { branchId, ...(categoryId ? { categoryId } : {}) },
-      select: { id: true, name: true, price: true, halfPrice: true },
+      select: {
+        id: true,
+        name: true,
+        price: true,
+        halfPrice: true,
+        servings: { select: { id: true, price: true } },
+      },
     });
     const move = (v: number) => {
       const next = Math.max(0, v * (1 + percent / 100));
@@ -368,13 +601,17 @@ export class MenuService {
       after: move(Number(i.price)),
       halfBefore: i.halfPrice == null ? null : Number(i.halfPrice),
       halfAfter: i.halfPrice == null ? null : move(Number(i.halfPrice)),
+      sizes: i.servings.map((s) => ({
+        id: s.id,
+        after: move(Number(s.price)),
+      })),
     }));
     const changed = changes.filter(
       (c) => c.before !== c.after || c.halfBefore !== c.halfAfter,
     );
     if (!preview && changed.length > 0) {
       await this.prisma.$transaction(
-        changed.map((c) =>
+        changed.flatMap((c) => [
           this.prisma.menuItem.update({
             where: { id: c.id },
             data: {
@@ -382,7 +619,13 @@ export class MenuService {
               ...(c.halfAfter != null ? { halfPrice: c.halfAfter } : {}),
             },
           }),
-        ),
+          ...c.sizes.map((s) =>
+            this.prisma.menuItemServing.update({
+              where: { id: s.id },
+              data: { price: s.after },
+            }),
+          ),
+        ]),
       );
       await this.audit.record({
         userId,

@@ -14,6 +14,20 @@ on its own installation, encrypted.
 | Outgoing webhooks (HMAC-signed, retries, delivery history) | Working (Settings → Webhooks) |
 | Incoming orders / API access (scoped, expiring, rotatable keys) | Working (Settings → API Keys; `/api/v1/integrations/*`) |
 | **Zomato, Swiggy, other aggregators** | **Working: signed inbound webhook** (see below) |
+| **United States: DoorDash, Uber Eats, Grubhub, order hubs** | Same signed inbound webhook; shown only to restaurants with a US branch (see below). Not yet exercised against a live partner account. |
+
+## United States delivery (DoorDash, Uber Eats, Grubhub)
+
+The three marketplaces deliver orders to a restaurant's POS through their own
+partner programs, not through an API a restaurant can call directly. Most US
+restaurants therefore receive them through an order-management hub (Otter,
+Deliverect, ItsaCheckmate, Olo and similar) or the marketplace's approved POS
+integration. OrderRestro offers `doordash`, `ubereats`, `grubhub` and
+`us-order-hub` on the same signed webhook as below. They appear in
+Settings -> Integrations only when a branch's country is United States (or once
+the connection exists). Zomato and Swiggy are likewise shown for India. Payments
+for the US are Stripe and Square (both have working adapters), listed first for
+a US branch under Settings -> Payment gateways.
 
 ## Zomato, Swiggy and aggregators
 
@@ -50,6 +64,19 @@ arrived; saving the secret or pressing *Check status* never does. Not built:
 sending accept / reject / ready back to the platform (that needs each
 platform's outbound API and sandbox), so staff still confirm status inside the
 platform or the aggregator.
+
+## UrbanPiper
+
+UrbanPiper does not sign webhook calls, so it has its own card (`urbanpiper`)
+that authenticates with a static header and reads UrbanPiper's own order relay
+and order status payloads. In UrbanPiper, register webhooks for `order_placed`
+and `order_status_update` with the card's URL and the header
+`X-OrderRestro-Secret: <secret>`.
+
+- Dish and option names (or `merchant_id`) must match the menu, or the order is refused with 422.
+- With several branches, set each store's `merchant_ref_id` to the branch id.
+- There is no timestamp to bound replays; a repeated order id never creates a second order.
+- Built from UrbanPiper's published documentation. **Not yet exercised against a live UrbanPiper account.**
 
 ## Statuses
 

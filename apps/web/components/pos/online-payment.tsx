@@ -1,7 +1,9 @@
 "use client";
 
+import { copyText } from "@/lib/copy";
 import { useStaffFormat } from "@/hooks/use-staff-format";
 import { useI18n } from "@/lib/i18n/context";
+import { toast } from "@/lib/toast";
 import { useQueryClient } from "@tanstack/react-query";
 import { QRCodeSVG } from "qrcode.react";
 import { CheckCircle2, Copy, ExternalLink, FlaskConical, Globe, Smartphone } from "lucide-react";
@@ -24,10 +26,14 @@ declare global {
   }
 }
 
-/** In the Android app the page opens in the phone's browser; elsewhere in a new tab. */
+/**
+ * In the Android app the page opens in the phone's browser; elsewhere in a new tab.
+ * A wallet link (nano:) has no page: it is handed to the wallet app in place.
+ */
 function openPaymentPage(url: string) {
   const native = typeof window === "undefined" ? undefined : window.OrderRestroNative;
   if (native?.openExternal) native.openExternal(url);
+  else if (url.startsWith("nano:")) window.location.assign(url);
   else window.open(url, "_blank", "noopener,noreferrer");
 }
 
@@ -105,7 +111,9 @@ export function OnlinePayment({ orderId, branchId, disabled }: { orderId: string
         <div className="flex flex-col items-center gap-2 rounded-lg bg-secondary/60 p-4 text-center">
           <Smartphone className="h-8 w-8 text-muted-foreground" aria-hidden />
           <p className="text-sm font-medium text-foreground">
-            {translate("Payment request sent to {phone} — waiting for customer PIN...", { phone: phone || translate("the customer's phone") })}
+            {active.pushTarget === "reader"
+              ? translate("Payment sent to the card reader — waiting for the customer to tap or insert their card...")
+              : translate("Payment request sent to {phone} — waiting for customer PIN...", { phone: phone || translate("the customer's phone") })}
           </p>
           <p className="text-xs text-muted-foreground" role="status" aria-live="polite">
             {translate("The bill closes only after {name} confirms the payment; this updates by itself.", { name: active.name })}
@@ -121,7 +129,7 @@ export function OnlinePayment({ orderId, branchId, disabled }: { orderId: string
             <Button type="button" size="sm" variant="outline" onClick={() => openPaymentPage(pay.checkoutUrl!)}>
               <ExternalLink className="mr-1.5 h-3.5 w-3.5" aria-hidden /> {translate("Open")}
             </Button>
-            <Button type="button" size="sm" variant="outline" onClick={() => void navigator.clipboard?.writeText(pay.checkoutUrl!).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); })}>
+            <Button type="button" size="sm" variant="outline" onClick={() => void copyText(pay.checkoutUrl!).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }).catch(() => toast.error(translate("Could not copy")))}>
               <Copy className="mr-1.5 h-3.5 w-3.5" aria-hidden /> {copied ? translate("Copied") : translate("Copy link")}
             </Button>
           </div>

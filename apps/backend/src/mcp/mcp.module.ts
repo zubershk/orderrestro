@@ -13,6 +13,12 @@ import { MarketingModule } from '../modules/marketing/marketing.module';
 import { OperationsModule } from '../modules/operations/operations.module';
 import { ReportsModule } from '../modules/reports/reports.module';
 import { AttendanceModule } from '../modules/attendance/attendance.module';
+import { AuditModule } from '../audit/audit.module';
+import { CustomersModule } from '../modules/customers/customers.module';
+import { KdsModule } from '../modules/kds/kds.module';
+import { InventoryModule } from '../modules/inventory/inventory.module';
+import { McpInventoryTools } from './mcp-inventory-tools';
+import { McpOrderTools } from './mcp-order-tools';
 import { McpController } from './mcp.controller';
 import { McpToolsBuilder } from './mcp-tools.builder';
 
@@ -30,9 +36,19 @@ import { McpToolsBuilder } from './mcp-tools.builder';
     ReportsModule,
     MarketingModule,
     OperationsModule,
+    AuditModule,
+    CustomersModule,
+    KdsModule,
+    InventoryModule,
   ],
   controllers: [McpController],
-  providers: [McpToolsBuilder, StaffApiKeyGuard, BranchAccessService],
+  providers: [
+    McpToolsBuilder,
+    McpOrderTools,
+    McpInventoryTools,
+    StaffApiKeyGuard,
+    BranchAccessService,
+  ],
   exports: [McpToolsBuilder],
 })
 export class McpModule {}

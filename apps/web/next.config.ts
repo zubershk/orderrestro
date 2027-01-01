@@ -37,6 +37,7 @@ const nextConfig: NextConfig = {
       { pathname: "/logo.png" },
       { pathname: "/ai-mascot.png" },
       { pathname: "/brand-lockup.png" },
+      { pathname: "/raktim-ranjit-logo.png" },
       { pathname: "/screenshots/**" },
       { pathname: "/icons/**" },
     ],
@@ -47,6 +48,9 @@ const nextConfig: NextConfig = {
   },
   poweredByHeader: false,
   async headers() {
+    // Every page is unframeable by default. When the operator opts in with EMBED_ALLOWED_ORIGINS,
+    // proxy.ts adds an enforced frame-ancestors policy to /order/... only; browsers give
+    // frame-ancestors precedence over this header, so the listed sites can frame that one page.
     return [{ source: "/:path*", headers: SECURITY_HEADERS }];
   },
   // socket.io's endpoint is literally "/socket.io/" — the backend 404s on the

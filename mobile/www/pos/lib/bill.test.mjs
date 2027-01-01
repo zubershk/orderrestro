@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeBill, settle, upiLink, round2 } from './bill.js';
+import { computeBill, settle, upiLink, round2, itemShare } from './bill.js';
 
 test('prices are tax-inclusive: the tax is backed out, never added', () => {
   const b = computeBill([{ price: 118, quantity: 1, taxRate: 18 }]);
@@ -53,4 +53,30 @@ test('the UPI link matches the server format', () => {
     upiLink({ vpa: 'shop@upi', name: 'My Shop', amount: 12.5, note: 'Order 1' }),
     'upi://pay?pa=shop@upi&pn=My%20Shop&am=12.50&cu=INR&tn=Order%201',
   );
+});
+
+test('splitting by item shares the discounted total and the last guest pays the rest', () => {
+  const lines = [{ price: 100, qty: 1, picked: 1 }, { price: 50, qty: 2 }];
+  const first = itemShare(180, 0, lines);
+  assert.equal(first, 90);
+  assert.equal(itemShare(180, first, [{ price: 50, qty: 2, picked: 2 }]), 90);
+  assert.equal(itemShare(180, 0, [{ price: 50, qty: 2 }]), 0);
+});
+
+const cart = (quantity) => [{ price: 250, quantity, taxRate: 0 }];
+
+test('a flat discount shrinks with the bill it was given on', () => {
+  const b = computeBill(cart(1), { discountFlat: 100, discountFlatBase: 1000, maxDiscountPercent: 10 });
+  assert.equal(b.discountAmount, 25);
+  assert.equal(b.discountFlat, 25);
+});
+
+test('percent and flat discounts share one limit', () => {
+  const b = computeBill(cart(4), { discountPercent: 10, discountFlat: 100, maxDiscountPercent: 10 });
+  assert.equal(b.total, 900);
+});
+
+test('a discount limit of 0 allows nothing, and no limit allows 100%', () => {
+  assert.equal(computeBill(cart(4), { discountPercent: 50, discountFlat: 100, maxDiscountPercent: 0 }).total, 1000);
+  assert.equal(computeBill(cart(4), { discountFlat: 1000 }).total, 0);
 });

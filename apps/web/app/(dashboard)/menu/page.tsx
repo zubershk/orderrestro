@@ -6,10 +6,13 @@ import Link from "next/link";
 import { useRef, useState } from "react";
 import { toast } from "@/lib/toast";
 import { AddCategoryDialog } from "@/components/menu/add-category-dialog";
+import { BranchAvailabilityDialog } from "@/components/menu/branch-availability-dialog";
 import { CoursesManagerDialog } from "@/components/menu/courses-manager";
 import { ImportCsvDialog } from "@/components/imports/import-csv-dialog";
 import { BulkPriceDialog } from "@/components/menu/bulk-price-dialog";
 import { AddItemDialog } from "@/components/menu/add-item-dialog";
+import { NewDrinkDialog } from "@/components/menu/new-drink-dialog";
+import { useIsBar } from "@/hooks/use-is-bar";
 import { ComboComponentsDialog } from "@/components/menu/combo-components-dialog";
 import { EditCategoryDialog } from "@/components/menu/edit-category-dialog";
 import { EditItemDialog } from "@/components/menu/edit-item-dialog";
@@ -41,6 +44,7 @@ import {
   type MenuCategory,
   type MenuItem,
 } from "@/hooks/use-menu";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { useMenuPauseLabels } from "@/hooks/use-menu-pauses";
 import { useDisplaySettings } from "@/hooks/use-settings";
 import { useI18n } from "@/lib/i18n/context";
@@ -54,8 +58,10 @@ export default function MenuPage() {
 }
 
 function BranchMenu({ branchId }: { branchId: string | null }) {
+  const isBar = useIsBar(branchId);
   const fmt = useStaffFormat();
   const { t } = useI18n();
+  const { confirm, dialog } = useConfirm();
   const { data: settings } = useDisplaySettings(branchId);
   const timezone = settings?.restaurant.timezone;
   const { data: me } = useCurrentUser();
@@ -115,16 +121,21 @@ function BranchMenu({ branchId }: { branchId: string | null }) {
   }
 
   const onDeleteCategory = (category: MenuCategory) => {
-    if (!confirm(t("Delete the \"{name}\" category? This cannot be undone.", { name: category.name }))) return;
-    deleteCategory.mutate(category.id, {
-      onSuccess: () => {
-        toast.success(t("\"{name}\" deleted", { name: category.name }));
-        if (selectedCategory?.id === category.id) setView("all");
-      },
-      onError: (err) =>
-        toast.error(
-          err instanceof ApiError ? err.message : t("Could not delete category — remove its items first"),
-        ),
+    confirm({
+      title: t("Delete the \"{name}\" category? This cannot be undone.", { name: category.name }),
+      destructive: true,
+      confirmLabel: t("Delete"),
+      onConfirm: () =>
+        deleteCategory.mutate(category.id, {
+          onSuccess: () => {
+            toast.success(t("\"{name}\" deleted", { name: category.name }));
+            if (selectedCategory?.id === category.id) setView("all");
+          },
+          onError: (err) =>
+            toast.error(
+              err instanceof ApiError ? err.message : t("Could not delete category — remove its items first"),
+            ),
+        }),
     });
   };
 
@@ -133,6 +144,7 @@ function BranchMenu({ branchId }: { branchId: string | null }) {
       <div className="flex flex-wrap items-center gap-4">
         {hasPermission(me?.user, "allergens.view") && <Link href="/allergens" className="text-sm font-medium text-primary underline underline-offset-4">{t("Allergen information")}</Link>}
         {canManage && <CoursesManagerDialog branchId={branchId} />}
+        {canManage && <BranchAvailabilityDialog />}
       </div>
       <div className="flex items-center justify-between">
         <div>
@@ -310,6 +322,7 @@ function BranchMenu({ branchId }: { branchId: string | null }) {
               <div className="flex flex-wrap items-center gap-2">
                 <BulkPriceDialog branchId={branchId} categories={categories ?? []} />
                 <ImportCsvDialog kind="menu" branchId={branchId} />
+                {isBar && hasPermission(me?.user, "inventory.manage") && <NewDrinkDialog branchId={branchId} categories={categories ?? []} />}
                 <AddItemDialog branchId={branchId} categories={categories ?? []} />
               </div>
             )}
@@ -562,6 +575,7 @@ function BranchMenu({ branchId }: { branchId: string | null }) {
           onClose={() => setEditingItem(null)}
         />
       )}
+      {dialog}
     </div>
   );
 }

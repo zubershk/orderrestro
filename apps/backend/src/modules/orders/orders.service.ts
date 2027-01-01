@@ -60,6 +60,7 @@ import {
 } from '../../common/online-price';
 import { ReferralsService } from '../referrals/referrals.service';
 import { VerifactuService } from '../verifactu/verifactu.service';
+import { MydataService } from '../mydata/mydata.service';
 import { fromMinor } from '../../payment-gateways/money';
 
 const KOT_FORWARD_STATUSES = [
@@ -135,6 +136,18 @@ export function planKotGroups<T extends KotPlanItem>(
   return [...groups.values()];
 }
 
+/**
+ * The platform's own order reference, sent with order webhooks so an aggregator
+ * or middleware can match the event to its order. Null for in-house orders.
+ */
+const externalRef = (order: {
+  externalSource: string | null;
+  externalOrderId: string | null;
+}) => ({
+  externalSource: order.externalSource,
+  externalOrderId: order.externalOrderId,
+});
+
 @Injectable()
 export class OrdersService {
   private readonly logger = new Logger(OrdersService.name);
@@ -149,6 +162,7 @@ export class OrdersService {
     private readonly marketing: MarketingService,
     private readonly webhooks: WebhooksService,
     private readonly verifactu: VerifactuService,
+    private readonly mydata: MydataService,
     private readonly referrals: ReferralsService,
     private readonly customers: CustomersService,
   ) {}
@@ -312,6 +326,7 @@ export class OrdersService {
       await this.assertOrderableOnWebsite(branchId, menuItemIds);
     const menuItems = await this.prisma.menuItem.findMany({
       where: { id: { in: menuItemIds }, branchId, isActive: true },
+      include: { servings: true },
     });
     if (menuItems.length !== menuItemIds.length) {
       throw new BadRequestException(
@@ -334,6 +349,12 @@ export class OrdersService {
                   : new Prisma.Decimal(
                       adjustOnlinePrice(Number(m.halfPrice), adjust),
                     ),
+              servings: m.servings.map((s) => ({
+                ...s,
+                price: new Prisma.Decimal(
+                  adjustOnlinePrice(Number(s.price), adjust),
+                ),
+              })),
             }
           : m,
       ]),
@@ -601,6 +622,7 @@ export class OrdersService {
               allergyNote: line.seat.allergyNote,
               // Half / Full / Custom as ordered (the name also says it); kept so a line can be told apart later.
               portion: line.cartItem.portion ?? null,
+              stockPerUnit: line.stockPerUnit,
               modifiers: {
                 create: line.selectedModifiers.map((m) => ({
                   modifier: { connect: { id: m.id } },
@@ -734,6 +756,7 @@ export class OrdersService {
     void this.webhooks.emitForBranch(branchId, 'order.created', {
       orderId: full.id,
       orderNumber: full.orderNumber,
+      ...externalRef(full),
       type: full.type,
       channel: full.channel,
       total: Number(full.totalAmount),
@@ -771,6 +794,7 @@ export class OrdersService {
       await this.assertOrderableOnWebsite(branchId, menuItemIds);
     const menuItems = await this.prisma.menuItem.findMany({
       where: { id: { in: menuItemIds }, branchId, isActive: true },
+      include: { servings: true },
     });
     if (menuItems.length !== menuItemIds.length) {
       throw new BadRequestException(
@@ -835,6 +859,7 @@ export class OrdersService {
               allergyNote: line.seat.allergyNote,
               // Half / Full / Custom as ordered (the name also says it); kept so a line can be told apart later.
               portion: line.cartItem.portion ?? null,
+              stockPerUnit: line.stockPerUnit,
               modifiers: {
                 create: line.selectedModifiers.map((m) => ({
                   modifier: { connect: { id: m.id } },
@@ -1079,6 +1104,12 @@ export class OrdersService {
       entityId: orderId,
       metadata: { orderNumber: order.orderNumber, type: order.type },
     });
+    void this.webhooks.emitForBranch(branchId, 'order.accepted', {
+      orderId,
+      orderNumber: order.orderNumber,
+      ...externalRef(order),
+      type: order.type,
+    });
     try {
       await this.notifications.notifyByPermission(branchId, 'kds.manage', {
         type: 'order.new',
@@ -1183,7 +1214,10 @@ export class OrdersService {
         throw error;
       }
 
-      const invoiced = await this.verifactu.ordersWithRecords(ids, tx);
+      const invoiced = [
+        ...(await this.verifactu.ordersWithRecords(ids, tx)),
+        ...(await this.mydata.ordersWithRecords(ids, tx)),
+      ];
       if (invoiced.length > 0) {
         throw new BadRequestException(
           'Sales with a VERI*FACTU invoice cannot be deleted - the fiscal log must keep them. Refund the sale instead.',
@@ -1424,6 +1458,7 @@ export class OrdersService {
     void this.webhooks.emitForBranch(branchId, 'order.cancelled', {
       orderId,
       orderNumber: order.orderNumber,
+      ...externalRef(order),
       type: order.type,
     });
 
@@ -1950,6 +1985,7 @@ export class OrdersService {
             status: item.status,
             portion: item.portion,
             portionRatio: item.portionRatio,
+            stockPerUnit: item.stockPerUnit,
             // Mirrors splitOrder's partial-line copy: the course name
             // snapshot travels, the course relation is not re-linked.
             courseNameSnapshot: item.courseNameSnapshot,
@@ -2618,6 +2654,8 @@ export class OrdersService {
             menuItemId: item.menuItemId,
             quantity: item.quantity,
             weightGrams: item.weightGrams ?? undefined,
+            stockPerUnit:
+              item.stockPerUnit == null ? undefined : Number(item.stockPerUnit),
             comboSelections: item.comboComponents.map((c) => ({
               componentItemId: c.componentItemId,
               quantity: c.quantity,
@@ -2682,6 +2720,7 @@ export class OrdersService {
         // Spain VERI*FACTU: the sale's fiscal record is written in this same transaction, so a sale
         // is never paid without it (and a failure to produce it rolls the payment back).
         await this.verifactu.recordPaidOrder(tx, orderId);
+        await this.mydata.recordPaidOrder(tx, orderId);
       });
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError) {
@@ -2751,6 +2790,7 @@ export class OrdersService {
       void this.webhooks.emitForBranch(branchId, 'order.paid', {
         orderId: updated.id,
         orderNumber: updated.orderNumber,
+        ...externalRef(updated),
         type: updated.type,
         total: Number(updated.totalAmount),
         tip: Number(updated.tipAmount),
@@ -3208,6 +3248,7 @@ export class OrdersService {
         });
       }
       await this.verifactu.recordRefund(tx, orderId, created.id, dto.amount);
+      await this.mydata.recordRefund(tx, orderId, created.id, dto.amount);
       await this.reverseRefundPoints(tx, {
         branchId,
         orderId,
@@ -3234,6 +3275,7 @@ export class OrdersService {
           menuItemId: string;
           quantity: number;
           weightGrams?: number | null;
+          stockPerUnit?: number;
           comboSelections?: { componentItemId: string; quantity: number }[];
         }[] = [];
         for (const ret of dto.returnedItems) {
@@ -3270,6 +3312,8 @@ export class OrdersService {
               item.weightGrams != null && item.quantity > 0
                 ? Math.round((item.weightGrams * ret.quantity) / item.quantity)
                 : undefined,
+            stockPerUnit:
+              item.stockPerUnit == null ? undefined : Number(item.stockPerUnit),
             // Frozen picks are per combo unit; the stock plan multiplies
             // them by the returned quantity itself, so pass them as-is.
             // (Scaling here too would restore only ret/item of the share.)
@@ -3561,6 +3605,7 @@ export class OrdersService {
             status: item.status,
             portion: item.portion,
             portionRatio: item.portionRatio,
+            stockPerUnit: item.stockPerUnit,
             modifiers: {
               create: item.modifiers.map((m) => ({
                 modifierId: m.modifierId,
@@ -3667,7 +3712,10 @@ export class OrdersService {
 
   private buildLine(
     cartItem: CartItemDto,
-    menuItemById: Map<string, Prisma.MenuItemGetPayload<Record<string, never>>>,
+    menuItemById: Map<
+      string,
+      Prisma.MenuItemGetPayload<{ include: { servings: true } }>
+    >,
     modifierById: Map<string, Prisma.ModifierGetPayload<Record<string, never>>>,
     taxMode: TaxMode,
     allowCustomPortion: boolean,
@@ -3706,13 +3754,32 @@ export class OrdersService {
     // snapshot, so KOTs, receipts, KDS and reports all show "(Half)" etc.
     let portionBase = Number(menuItem.price);
     let portionSuffix = '';
+    // Stock this line takes per unit, frozen from the pour size.
+    let stockPerUnit: number | null = null;
     let weighted: {
       weightGrams: number;
       weightPricePerKg: number;
       grossWeightGrams: number | null;
       tareWeightGrams: number | null;
     } | null = null;
-    if (menuItem.soldByWeight) {
+    if (cartItem.servingId) {
+      const serving = menuItem.servings.find(
+        (s) => s.id === cartItem.servingId,
+      );
+      if (!serving) {
+        throw new BadRequestException(
+          `That size of ${menuItem.name} is not on the menu`,
+        );
+      }
+      if (cartItem.portion || cartItem.weightGrams != null) {
+        throw new BadRequestException(
+          `${menuItem.name} takes a size, not a portion or weight`,
+        );
+      }
+      portionBase = Number(serving.price);
+      portionSuffix = ` (${serving.name})`;
+      stockPerUnit = Number(serving.quantity);
+    } else if (menuItem.soldByWeight) {
       // Weighed lines price from the scale/manual weight, never from a
       // client-sent price: charge = per-kg price x grams, rounded once
       // here (the same round2 the rest of pricing uses), then treated
@@ -3910,6 +3977,7 @@ export class OrdersService {
       weighted,
       course,
       comboSelections,
+      stockPerUnit,
     };
   }
 
@@ -4294,6 +4362,8 @@ export class OrdersService {
           select: {
             id: true,
             orderNumber: true,
+            externalSource: true,
+            externalOrderId: true,
             table: { select: { assignedWaiterId: true, number: true } },
           },
         },
@@ -4322,7 +4392,12 @@ export class OrdersService {
     const now = new Date();
     const stamps: Prisma.KotUpdateManyMutationInput = {};
     if (target === 'HELD') stamps.heldAt = now;
-    if (target === 'ACCEPTED') stamps.acceptedAt = now;
+    // Firing a held ticket in the fast flow skips ACCEPTED, but the kitchen's
+    // clock still has to start from that moment (see kitchenClockStart).
+    const accepts =
+      target === 'ACCEPTED' ||
+      (target === 'PREPARING' && kot.status === 'HELD');
+    if (accepts) stamps.acceptedAt = now;
     if (target === 'READY') stamps.readyAt = now;
     if (target === 'SERVED') stamps.servedAt = now;
 
@@ -4332,7 +4407,7 @@ export class OrdersService {
         data: {
           status: target,
           ...stamps,
-          ...(target === 'ACCEPTED' && userId ? { acceptedById: userId } : {}),
+          ...(accepts && userId ? { acceptedById: userId } : {}),
         },
       });
       if (moved.count === 0) {
@@ -4367,6 +4442,33 @@ export class OrdersService {
         to: target,
       },
     });
+
+    // Tell subscribed systems once the WHOLE order reaches the stage, not on
+    // each round's ticket: a second round must not announce "ready" twice.
+    if (target === 'READY' || target === 'SERVED') {
+      const live = await this.prisma.kot.findMany({
+        where: {
+          orderId: kot.order.id,
+          status: { notIn: ['REJECTED', 'CANCELLED'] },
+        },
+        select: { status: true },
+      });
+      const reached =
+        target === 'SERVED'
+          ? live.every((k) => k.status === 'SERVED')
+          : live.every((k) => k.status === 'READY' || k.status === 'SERVED');
+      if (live.length > 0 && reached) {
+        void this.webhooks.emitForBranch(
+          branchId,
+          target === 'SERVED' ? 'order.served' : 'order.ready',
+          {
+            orderId: kot.order.id,
+            orderNumber: kot.order.orderNumber,
+            ...externalRef(kot.order),
+          },
+        );
+      }
+    }
 
     // Waiter assignment lives on Table (assignedWaiterId), not Order — a
     // KOT's order carries a table only for dine-in; takeaway/delivery orders

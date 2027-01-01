@@ -1,4 +1,19 @@
 import type { IngredientUnit, StaffRole } from "@nodedr-restaurant/types";
+import { splitBottles } from "./bottles.ts";
+
+// The app's English is British (en-GB), which writes dollars as "US$12.50". A restaurant
+// that trades in dollars expects "$12.50", so English follows the currency's own region.
+const ENGLISH_FOR_CURRENCY: Record<string, string> = {
+  USD: "en-US",
+  CAD: "en-CA",
+  AUD: "en-AU",
+  NZD: "en-NZ",
+};
+
+export function currencyLocale(locale: string | undefined, currency: string): string | undefined {
+  if (locale && !/^en(-GB)?$/i.test(locale)) return locale;
+  return ENGLISH_FOR_CURRENCY[currency.toUpperCase()] ?? locale;
+}
 
 export function formatCurrency(
   value: number | string,
@@ -8,7 +23,7 @@ export function formatCurrency(
   // While settings load, never label a payment with another restaurant's currency.
   if (!currency || !/^[a-z]{3}$/i.test(currency)) return "—";
   const amount = typeof value === "string" ? Number(value) : value;
-  return new Intl.NumberFormat(locale, {
+  return new Intl.NumberFormat(currencyLocale(locale, currency), {
     style: "currency",
     currency,
     maximumFractionDigits: 2,
@@ -46,6 +61,8 @@ export function createStaffFormat(
   t: (key: string, values?: Record<string, string | number>) => string,
   restaurantCurrency?: string,
 ) {
+  // Dates follow the restaurant's country like money does: a dollar restaurant reads month first.
+  if (restaurantCurrency) localeTag = currencyLocale(localeTag, restaurantCurrency) ?? localeTag;
   return {
     localeTag,
     currency: (value: string | number, currency = restaurantCurrency) => formatCurrency(value, currency, localeTag),
@@ -66,6 +83,14 @@ export function createStaffFormat(
     unit(code: string | null | undefined) {
       if (!code) return "";
       return Object.hasOwn(UNIT_LABELS, code) ? t(UNIT_LABELS[code as IngredientUnit]) : code;
+    },
+    /** Stock as bottles plus what is left in the open one, or a plain quantity and unit. */
+    stock(item: { currentStock: string | number; unit: IngredientUnit; bottleSize?: string | null }, value: string | number = item.currentStock) {
+      const unit = t(UNIT_LABELS[item.unit]);
+      const split = splitBottles(value, item.bottleSize);
+      if (!split) return `${this.quantity(Number(value))} ${unit}`;
+      const bottles = split.bottles === 1 ? t("1 bottle") : t("{count} bottles", { count: split.bottles });
+      return split.rest ? `${bottles} + ${this.quantity(split.rest)} ${unit}` : bottles;
     },
     percent(value: number, fractionDigits?: number) {
       return (value / 100).toLocaleString(localeTag, {

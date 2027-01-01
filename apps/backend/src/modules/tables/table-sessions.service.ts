@@ -1,3 +1,4 @@
+import { trimSourceFails } from './source-fails';
 import {
   createHash,
   createHmac,
@@ -91,9 +92,11 @@ export class TableSessionsService {
   ) {
     const table = await this.prisma.table.findFirst({
       where: { id: tableId, floor: { branchId } },
-      select: { id: true, number: true },
+      select: { id: true, number: true, status: true },
     });
     if (!table) throw new NotFoundException('Table not found');
+    if (table.status === 'OUT_OF_SERVICE')
+      throw new BadRequestException('This table is out of service.');
     const h = Math.min(12, Math.max(1, Math.floor(hours)));
     const code = this.makeCode();
     const s = await this.prisma.$transaction(async (tx) => {
@@ -226,7 +229,7 @@ export class TableSessionsService {
       nowWindow - window <= 1 &&
       same(mac, macOf(s.joinSecret, s.id, window));
     if (!fresh) {
-      if (sourceFails.size > 5000) sourceFails.clear();
+      trimSourceFails(sourceFails, 5000);
       const fails = (mine && mine.until === 0 ? mine.fails : 0) + 1;
       sourceFails.set(
         key,
@@ -309,7 +312,7 @@ export class TableSessionsService {
     });
     if (holders.length > 0 && !already) {
       // Another phone already holds this table's pass for this visit.
-      if (sourceFails.size > 5000) sourceFails.clear();
+      trimSourceFails(sourceFails, 5000);
       const fails = (mine && mine.until === 0 ? mine.fails : 0) + 1;
       sourceFails.set(
         key,
@@ -551,7 +554,7 @@ export class TableSessionsService {
       );
     const code = normalise(rawCode ?? '');
     if (code.length !== CODE_LENGTH || !same(sha(code), s.codeHash)) {
-      if (sourceFails.size > 5000) sourceFails.clear();
+      trimSourceFails(sourceFails, 5000);
       const fails = (mine && mine.until === 0 ? mine.fails : 0) + 1;
       sourceFails.set(
         key,

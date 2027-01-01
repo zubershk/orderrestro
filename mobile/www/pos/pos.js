@@ -2,16 +2,23 @@ import { offlineAllergens, allergenMessages } from './lib/allergens.js';
 // OrderRestro standalone POS. Opens with no connection, sells from the menu
 // saved on this phone, prints, and sends the sales to the restaurant server
 // whenever it can. Plain DOM + modules: nothing here needs a build step.
-import { computeBill, round2, settle, upiLink } from './lib/bill.js';
+import { computeBill, round2, settle, upiLink, discountLimit } from './lib/bill.js';
 import { dayOf, daysAgo, storedZone, today } from './lib/calendar.js';
 import { currencyCode, formatMoney, saleCurrency, supportsUpi } from './lib/money.js';
 import { setupLanguage, setupText } from './lib/setup-language.js';
 import { menuMatchLocale, menuMatchText, menuMismatchReason, menuMatchSummary } from './lib/menu-match-i18n.js';
-import { suggestCurrency, suggestRegion } from './lib/region-currency.js';
+import { suggestCurrency, suggestRegion, dialCode, DIAL_REGIONS } from './lib/region-currency.js';
 import { escposReceipt, htmlReceipt, toBase64 } from './lib/receipt.js';
 import { completeCheckout, events, reservations, expenses, kots, kv, newId, nextKotNumber, nextLocalNumber, nextOrderNumber, orders, readEverything, refunds, replaceEverything, sales, saveKotWithOrder, savePendingSale, shifts } from './lib/store.js';
-import { agingBuckets, backupJson, buildCollection, buildExpense, buildRefund, closeDay, dayBooks, dueOf, dueSales, expensesCsv, parseBackup, rangeBooks, refundableLines, refundedTotal, salesCsv } from './lib/books.js';
-import { planTables } from './lib/tables.js';
+import { startTranslating, tr } from './lib/translate.js';
+import { itemShare } from './lib/bill.js';
+import { popularDishes, shrinkImage } from './lib/photos.js';
+import { mergeOrders } from './lib/orders.js';
+import { DRAWER_KICK } from './lib/receipt.js';
+import { agingBuckets, backupJson, buildCollection, buildExpense, buildRefund, closeDay, dayBooks, dueOf, dueSales, expensesCsv, parseBackup, rangeBooks, refundableLines, refundedTotal, salesCsv, phoneOk } from './lib/books.js';
+import { isLocked, lockBackup, unlockBackup } from './lib/backup-crypto.js';
+import { rememberBackupKey, restoreLocalAccount, saveLocalProfile } from './lib/local.js';
+import { planTables, TABLE_SHAPES, tableIcon } from './lib/tables.js';
 import { pushKey } from './lib/scanburst.js';
 import { buildChoice, defaultPicks, findByCode, lineKey, needsChoice } from './lib/options.js';
 import { reorderLines } from './lib/reorder.js';
@@ -59,6 +66,15 @@ function allergenNotice(item, selectedIds = []) {
 const restaurantZone = () => storedZone(S.snap?.restaurant.timezone);
 const transactionTime = (value) => new Date(value).toLocaleString(undefined, { timeZone: restaurantZone() });
 const transactionDate = (value) => new Date(value).toLocaleDateString(undefined, { timeZone: restaurantZone() });
+// Quick "cash received" buttons: bills a customer in that currency would actually hand over.
+// Dollar-style currencies get 5/10/20/50/100 notes at or above the total; the rest keep the
+// original rupee-style 100/200/500/2000 shortcuts.
+const DOLLAR_NOTES = new Set(['USD', 'CAD', 'AUD', 'NZD', 'EUR', 'GBP', 'CHF', 'SGD']);
+function cashQuickAmounts(total, currency) {
+  if (!DOLLAR_NOTES.has(currencyCode(currency))) return [total, 100, 200, 500, 2000];
+  const notes = [5, 10, 20, 50, 100].filter((n) => n >= total).slice(0, 3);
+  return [total, ...(notes.length ? notes : [100])];
+}
 const money = (value) => formatMoney(value, S.snap.restaurant.currency);
 const billMoney = (sale, value) => formatMoney(value, saleCurrency(sale, S.snap.restaurant));
 const matchLanguage = () => {
@@ -148,12 +164,27 @@ const histBackIf = (test) =>
   );
 
 let checkPaymentPause;
+let opener = null; // what to give focus back to when the sheet closes
+/** A screen reader announces the dialog by its heading, however often its contents are redrawn. */
+function nameDialog(panel) {
+  const label = () => {
+    const title = panel.querySelector('h2');
+    if (title) panel.setAttribute('aria-label', title.textContent);
+  };
+  label();
+  new MutationObserver(label).observe(panel, { childList: true, subtree: true });
+}
 function openSheet(html, onMount) {
   checkPaymentPause = undefined;
   const s = $('sheet');
-  if (s.hidden) histPush({ sheet: true });
-  s.innerHTML = `<div class="panel" role="dialog" aria-modal="true">${html}</div>`;
+  if (s.hidden) {
+    histPush({ sheet: true });
+    opener = document.activeElement;
+  }
+  s.innerHTML = `<div class="panel" role="dialog" aria-modal="true" tabindex="-1">${html}</div>`;
   s.hidden = false;
+  nameDialog(s.firstElementChild);
+  s.firstElementChild.focus({ preventScroll: true });
   s.onclick = (e) => {
     if (e.target === s) closeSheet();
   };
@@ -166,6 +197,10 @@ function closeSheet(fromBack = false) {
   const s = $('sheet');
   const wasOpen = !s.hidden;
   s.hidden = true;
+  if (wasOpen) {
+    if (opener?.isConnected) opener.focus({ preventScroll: true });
+    opener = null;
+  }
   if (wasOpen && fromBack !== true) histBackIf((st) => st.sheet);
   s.innerHTML = '';
   SJ = null;
@@ -184,7 +219,7 @@ const qtyOf = (itemId) => [...S.cart.values()].filter((l) => l.item.id === itemI
 const billOf = (extra = {}) =>
   computeBill(
     cartLines().map((l) => ({ price: l.item.price, quantity: l.qty, taxRate: l.item.taxRate })),
-    { taxMode: S.snap.branch.taxMode, discountPercent: S.discountPercent, serviceChargePct: S.serviceCharge && can('offlineOptions') ? S.scPct : 0, ...extra },
+    { taxMode: S.snap.branch.taxMode, discountPercent: S.discountPercent, discountFlat: S.discountFlat || 0, discountFlatBase: S.discountFlatBase || 0, maxDiscountPercent: S.snap.restaurant.maxManualDiscountPercent, serviceChargePct: S.serviceCharge && can('offlineOptions') ? S.scPct : 0, ...extra },
   );
 const cartCount = () => cartLines().reduce((n, l) => n + l.qty, 0);
 
@@ -214,7 +249,8 @@ function saleFrom(localNumber, bill, payments, change, currency = S.snap.restaur
     ...(S.customer.phone || S.customer.name ? { customer: { name: S.customer.name.trim(), phone: S.customer.phone.trim() } } : {}),
     ...(S.who ? { staffId: S.who.id, staffName: S.who.name, ...(S.who.serverId ? { staffServerId: S.who.serverId } : {}) } : {}),
     discountPercent: S.discountPercent || 0,
-    discountReason: S.discountPercent > 0 ? S.discountReason.trim() : '',
+    ...(bill.discountFlat > 0 ? { discountFlat: bill.discountFlat } : {}),
+    discountReason: S.discountPercent > 0 || bill.discountFlat > 0 ? S.discountReason.trim() : '',
     taxMode: S.snap.branch.taxMode || 'INCLUSIVE',
     bill: { subtotal: bill.subtotal, discountAmount: bill.discountAmount, serviceCharge: bill.serviceCharge || 0, tax: bill.tax, total: bill.total },
     payments,
@@ -242,8 +278,11 @@ async function persistOrder() {
   const lines = [...S.cart.values()].filter((l) => l.qty > 0 || (l.sent || 0) > 0);
   let o = S.orderId ? await orders.get(S.orderId) : null;
   if (!lines.length) {
-    if (o && !(o.kotNumbers || []).length) await orders.del(o.id);
-    if (o && !(o.kotNumbers || []).length) S.orderId = null;
+    if (o && o.status === 'OPEN' && !(o.kotNumbers || []).length) {
+      // Never deleted: a bill shown to a guest must not be able to vanish. The day's figures count it as cancelled.
+      await orders.put({ ...o, items: o.peakItems || o.items, status: 'VOID', voidReason: 'Removed', voidedAt: new Date().toISOString(), ...(S.who ? { voidedBy: S.who.name } : {}) });
+      S.orderId = null;
+    }
     if (!S.orderId) await kv.del('currentOrderId');
     return;
   }
@@ -254,11 +293,15 @@ async function persistOrder() {
   o.type = S.type;
   o.tableLabel = S.type === 'DINE_IN' ? S.table || '' : '';
   o.discountPercent = S.discountPercent || 0;
+  o.discountFlat = S.discountFlat || 0;
+  o.discountFlatBase = S.discountFlatBase || 0;
   o.discountReason = S.discountReason || '';
   o.serviceCharge = !!S.serviceCharge;
   o.customer = S.customer.name || S.customer.phone ? { ...S.customer } : undefined;
   o.updatedAt = new Date().toISOString();
   o.items = lines.map((l) => ({ key: keyOf({ ...l, menuItemId: l.item.id }), menuItemId: l.item.id, name: l.item.name, baseName: l.baseName || l.item.name, price: l.item.price, taxRate: l.item.taxRate, qty: l.qty, sent: l.sent || 0, note: l.note || '', ...(l.portion ? { portion: l.portion } : {}), ...(l.mods && l.mods.length ? { mods: l.mods } : {}) }));
+  const worth = (items) => items.reduce((n, l) => n + l.price * l.qty, 0);
+  if (!o.peakItems || worth(o.items) >= worth(o.peakItems)) o.peakItems = o.items.map((l) => ({ ...l }));
   await orders.put(o);
   await kv.set('currentOrderId', o.id);
 }
@@ -266,6 +309,8 @@ function resetCart() {
   S.cart = new Map();
   S.orderId = null;
   S.discountPercent = 0;
+  S.discountFlat = 0;
+  S.discountFlatBase = 0;
   S.discountReason = '';
   S.table = '';
   S.type = 'TAKEAWAY';
@@ -287,6 +332,8 @@ function loadOrder(o) {
   S.type = o.type;
   S.table = o.tableLabel || '';
   S.discountPercent = o.discountPercent || 0;
+  S.discountFlat = o.discountFlat || 0;
+  S.discountFlatBase = o.discountFlatBase || 0;
   S.discountReason = o.discountReason || '';
   kv.set('currentOrderId', o.id);
 }
@@ -300,7 +347,7 @@ async function restoreCurrent() {
 const orderBill = (o) =>
   computeBill(
     o.items.filter((l) => l.qty > 0).map((l) => ({ price: l.price, quantity: l.qty, taxRate: l.taxRate })),
-    { taxMode: S.snap.branch.taxMode, discountPercent: o.discountPercent || 0, serviceChargePct: o.serviceCharge && can('offlineOptions') ? S.scPct : 0 },
+    { taxMode: S.snap.branch.taxMode, discountPercent: o.discountPercent || 0, discountFlat: o.discountFlat || 0, discountFlatBase: o.discountFlatBase || 0, maxDiscountPercent: S.snap.restaurant.maxManualDiscountPercent, serviceChargePct: o.serviceCharge && can('offlineOptions') ? S.scPct : 0 },
   );
 
 /** Move to another order (or a fresh one), keeping the current one saved. */
@@ -320,7 +367,7 @@ async function printKot(kot, { reprint = false } = {}) {
   const printer = savedPrinter();
   if (!np || !printer) return 'none';
   try {
-    await np.btPrint({ address: printer.address, data: toBase64(escposKot({ ...kot, reprint }, S.snap)) });
+    await sendToPrinter(printer, escposKot({ ...kot, reprint }, S.snap));
     return 'printed';
   } catch {
     return 'failed';
@@ -348,6 +395,22 @@ async function printKotPdf(kot, { reprint = false } = {}) {
   return 'pdf';
 }
 
+/** Save a ticket for `change` and mark the order as told. One transaction: the ticket and "sent" are saved together. */
+async function makeKot(o, change) {
+  const number = await nextKotNumber();
+  const kot = { id: newId(), number, orderId: o.id, orderNumber: o.number, at: new Date().toISOString(), type: o.type, tableLabel: o.tableLabel, add: change.add, cancel: change.cancel, status: 'NEW', print: 'none' };
+  markSent(o, number);
+  await saveKotWithOrder(kot, o);
+  return kot;
+}
+
+/** Print a ticket nobody asked for by hand, without holding up the till. */
+async function printLater(kot) {
+  kot.print = await printKot(kot);
+  await kots.put(kot);
+  if (kot.print === 'failed') toast(`KOT ${kot.number} did not print. It is under Sales, Kitchen tickets today.`, 6000);
+}
+
 /** Make the KOT for what is new on this order, then print it (Bluetooth) or open it as a PDF. */
 async function sendToKitchen(mode = 'bt') {
   await flushPersist();
@@ -359,13 +422,11 @@ async function sendToKitchen(mode = 'bt') {
   if (d.empty) return toast('Everything on this order is already on a KOT. Use Reprint to print the last one again.');
   const tables = S.snap.floors.flatMap((f) => f.tables);
   if (o.type === 'DINE_IN' && tables.length && !o.tableLabel) return toast('Choose the table first.');
-  const number = await nextKotNumber();
-  const kot = { id: newId(), number, orderId: o.id, orderNumber: o.number, at: new Date().toISOString(), type: o.type, tableLabel: o.tableLabel, add: d.add, cancel: d.cancel, status: 'NEW', print: 'none' };
-  markSent(o, number);
-  await saveKotWithOrder(kot, o); // one transaction: the ticket and "sent" are saved together
+  const kot = await makeKot(o, d);
   for (const l of S.cart.values()) l.sent = l.qty;
   kot.print = mode === 'pdf' ? await printKotPdf(kot) : await printKot(kot);
   await kots.put(kot);
+  const { number } = kot;
   toast(kot.print === 'printed' ? `KOT ${number} printed` : kot.print === 'pdf' ? `KOT ${number} ready to print or save` : kot.print === 'failed' ? `KOT ${number} saved, but it did not print. Tap Reprint last KOT.` : `KOT ${number} saved. No printer chosen: pick one in Sync, or use KOT PDF.`, 4200);
 }
 
@@ -376,7 +437,8 @@ async function reprintLastKot(mode = 'bt') {
   const k = mine[0];
   if (!k) return toast('There is no KOT for this order yet.');
   if (mode === 'bt' && !savedPrinter()) await choosePrinter();
-  k.print = mode === 'pdf' ? await printKotPdf(k, { reprint: true }) : await printKot(k, { reprint: true });
+  const reprint = k.print === 'printed' || k.print === 'pdf'; // a ticket the kitchen never got is not a reprint
+  k.print = mode === 'pdf' ? await printKotPdf(k, { reprint }) : await printKot(k, { reprint });
   await kots.put(k);
   toast(k.print === 'failed' ? 'It did not print. Check the printer.' : `KOT ${k.number} sent to print again`);
 }
@@ -392,15 +454,17 @@ function cancelOrderSheet() {
       await flushPersist();
       const o = S.orderId ? await orders.get(S.orderId) : null;
       const sentTo = o && (o.kotNumbers || []).length;
-      p.querySelector('#kw').textContent = sentTo ? `KOT ${o.kotNumbers.join(', ')} was already printed. Tell the kitchen to stop.` : 'No KOT was printed. The order is kept as a record, not deleted.';
+      p.querySelector('#kw').textContent = sentTo ? tr('KOT {numbers} was already printed. Tell the kitchen to stop.', { numbers: o.kotNumbers.join(', ') }) : 'No KOT was printed. The order is kept as a record, not deleted.';
       p.querySelector('#yes').onclick = async () => {
-        if (sentTo && !(await managerOK(`Cancel order ${o.number}: the kitchen already has KOT ${o.kotNumbers.join(', ')}.`))) return;
+        if (sentTo && !(await managerOK(tr('Cancel order {number}: the kitchen already has KOT {numbers}.', { number: o.number, numbers: o.kotNumbers.join(', ') })))) return;
         if (o) {
           o.status = 'VOID';
           o.voidReason = p.querySelector('#cr').value;
           o.voidedAt = new Date().toISOString();
           await orders.put(o);
           for (const k of await kots.all()) if (k.orderId === o.id && k.status !== 'SERVED' && k.status !== 'CANCELLED') await kots.put({ ...k, status: 'CANCELLED' });
+          const stop = o.items.filter((l) => l.sent > 0).map((l) => ({ menuItemId: l.menuItemId, name: l.name, qty: l.sent, note: l.note || '' }));
+          if (sentTo && stop.length) printLater(await makeKot(o, { add: [], cancel: stop }));
         }
         resetCart();
         closeSheet();
@@ -426,9 +490,21 @@ function choosePrinter() {
     const np = plugins().NativePrinter;
     if (!np) return resolve(null);
     openSheet(
-      `<header><h2>Choose a Bluetooth printer</h2><button class="x" data-close aria-label="Close">&times;</button></header>
-       <div class="body"><p class="mute">Switch the printer on and pair it once in the phone's Bluetooth settings. Pick it here.</p><div id="pl"><p class="mute">Looking&hellip;</p></div></div>`,
+      `<header><h2>Choose a printer</h2><button class="x" data-close aria-label="Close">&times;</button></header>
+       <div class="body"><p class="mute">Bluetooth: switch the printer on and pair it once in the phone's Bluetooth settings, then pick it here.</p><div id="pl"><p class="mute">Looking&hellip;</p></div>
+         <form id="netp" class="mt"><label for="netip">Network printer (WiFi or cable)</label><div class="searchrow"><input id="netip" inputmode="decimal" autocapitalize="none" placeholder="192.168.1.50" value="${esc(savedPrinter()?.host || '')}"><button class="btn ghost" type="submit">Use</button></div></form>
+         <label class="chk mt"><input type="checkbox" id="drawer" ${drawerOn() ? 'checked' : ''}> Open the cash drawer on cash sales</label></div>`,
       async (p) => {
+        p.querySelector('#drawer').onchange = (e) => localStorage.setItem(DRAWER_KEY, e.target.checked ? '1' : '0');
+        p.querySelector('#netp').onsubmit = (e) => {
+          e.preventDefault();
+          const [host, port] = p.querySelector('#netip').value.trim().split(':');
+          if (!/^[A-Za-z0-9.-]{3,253}$/.test(host || '')) return toast('Enter the printer address, for example 192.168.1.50');
+          const printer = { name: `Network printer ${host}`, host, port: Number(port) || 9100 };
+          localStorage.setItem(PRINTER_KEY, JSON.stringify(printer));
+          closeSheet();
+          resolve(printer);
+        };
         p.querySelector('[data-close]').onclick = () => {
           closeSheet();
           resolve(null);
@@ -457,19 +533,30 @@ function choosePrinter() {
   });
 }
 
-async function printBluetooth(bytes) {
+const DRAWER_KEY = 'orderrestro.drawer';
+const drawerOn = () => localStorage.getItem(DRAWER_KEY) === '1';
+
+/** Bytes to the chosen printer: a network printer by address, otherwise Bluetooth. */
+function sendToPrinter(printer, bytes) {
   const np = plugins().NativePrinter;
-  if (!np) return toast('Bluetooth printing works in the OrderRestro app.');
+  return printer.host
+    ? np.netPrint({ host: printer.host, port: printer.port || 9100, data: toBase64(bytes) })
+    : np.btPrint({ address: printer.address, data: toBase64(bytes) });
+}
+
+async function printBytes(bytes, { quiet = false } = {}) {
+  if (!plugins().NativePrinter) return quiet ? undefined : toast('Printing works in the OrderRestro app.');
   let printer = savedPrinter();
-  if (!printer) printer = await choosePrinter();
+  if (!printer && !quiet) printer = await choosePrinter();
   if (!printer) return;
   try {
-    await np.btPrint({ address: printer.address, data: toBase64(bytes) });
-    toast('Sent to the printer');
+    await sendToPrinter(printer, bytes);
+    if (!quiet) toast('Sent to the printer');
   } catch (e) {
     toast(e.message || 'Could not print');
   }
 }
+const printBluetooth = (bytes) => printBytes(bytes);
 
 async function printPdf(sale, opts) {
   const upiSvg = opts.upiUri && window.OrderRestroQR ? await window.OrderRestroQR.svg(opts.upiUri, 240) : null;
@@ -533,7 +620,13 @@ async function renderLogin(message) {
     <hr class="sep">
     <button class="btn line block" id="nosrv" type="button">${(await hasLocalAccount()) ? 'Open my account on this phone' : 'No server yet? Create an account on this phone'}</button>
   </form>`;
-  $('nosrv').onclick = async () => ((await hasLocalAccount()) ? renderUnlock() : renderSetup());
+  $('nosrv').onclick = async () => {
+    try {
+      (await hasLocalAccount()) ? renderUnlock() : renderSetup();
+    } catch (e) {
+      toast(e.message || 'Could not open account.', 5000);
+    }
+  };
   $('lf').onsubmit = async (ev) => {
     ev.preventDefault();
     const go = $('go');
@@ -543,7 +636,11 @@ async function renderLogin(message) {
     if (base && !/^https?:\/\//i.test(base)) base = (/^[\d.]+(:\d+)?$/.test(base) ? 'http://' : 'https://') + base;
     try {
       if (!(await reachable(base))) throw new Error("Can't reach that server from here. Check the address and that you are online.");
+      if (/^http:\/\//i.test(base) && !isLocalAddress(base) && !confirm(tr('{address} is not encrypted: anyone on the way can read your password. Sign in anyway?', { address: base }))) throw new Error('Use an https:// address.');
+      forgetServerKey(); // signing in by hand pairs this phone with whatever server answers
+      if (!(await sameServer(base))) throw new Error('That server is not the one this phone is connected to. Change the server on the connect screen first.');
       await login(base, $('id').value.trim(), $('pw').value);
+      await rememberBackupKey($('pw').value);
       await pullSnapshot(base);
       await kv.set('deviceName', (await kv.get('deviceName')) || `Phone-${newId().slice(0, 4)}`);
       S.snap = await kv.get('snapshot');
@@ -556,16 +653,39 @@ async function renderLogin(message) {
 
 
 // ------------------------------------------------- on this phone (no server) ---
+const phoneLanguage = () => navigator.languages?.[0] || 'en';
+function displayNames(type) {
+  try { return new Intl.DisplayNames([phoneLanguage()], { type }); } catch { return null; }
+}
+/** Every country a phone can name, as "🇮🇳 India (+91)", in the phone's language. */
+function countryChoices(chosen) {
+  const names = displayNames('region');
+  const flag = (code) => String.fromCodePoint(...[...code].map((c) => 0x1f1a5 + c.charCodeAt(0)));
+  return [...new Set([...DIAL_REGIONS, chosen].filter(Boolean))]
+    .map((code) => ({ code, name: names?.of(code) || code }))
+    .sort((a, b) => a.name.localeCompare(b.name, phoneLanguage()))
+    .map(({ code, name }) => `<option value="${esc(code)}" ${code === chosen ? 'selected' : ''}>${flag(code)} ${esc(name)} ${dialCode(code)}</option>`)
+    .join('');
+}
+/** A value already saved stays selectable even if this WebView's list spells it differently. */
+function choices(values, chosen, label = (v) => v) {
+  return (chosen && !values.includes(chosen) ? [chosen, ...values] : values)
+    .map((v) => `<option value="${esc(v)}" ${v === chosen ? 'selected' : ''}>${esc(label(v))}</option>`)
+    .join('');
+}
+const regionSummary = (currency, timezone) => [currency, timezone.replaceAll('_', ' ')].filter(Boolean).join(' · ');
+
 function regionFields({ country, currency, timezone, upiVpa }) {
-  const options = (values) => values.map((v) => `<option value="${esc(v)}"></option>`).join('');
-  return `<label for="region-country">${setupText('Country code')}</label>
-    <input id="region-country" maxlength="2" autocapitalize="characters" placeholder="${setupText('e.g. BR')}" value="${esc(country)}">
-    <label for="region-currency">${setupText('Currency')}</label>
-    <input id="region-currency" maxlength="3" list="currencies" autocapitalize="characters" placeholder="${setupText('e.g. BRL')}" value="${esc(currency)}">
-    <datalist id="currencies">${options(Intl.supportedValuesOf?.('currency') || [])}</datalist>
-    <label for="region-timezone">${setupText('Time zone')}</label>
-    <input id="region-timezone" list="timezones" autocapitalize="none" placeholder="${setupText('e.g. America/Sao_Paulo')}" value="${esc(timezone)}">
-    <datalist id="timezones">${options(['UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])])}</datalist>
+  const currencyName = displayNames('currency');
+  return `<label for="region-country">${setupText('Country')}</label>
+    <select id="region-country"><option value="">${setupText('Choose a country')}</option>${countryChoices(country)}</select>
+    <details class="region" ${currency && timezone ? '' : 'open'}>
+      <summary><span id="region-summary">${esc(regionSummary(currency, timezone))}</span> <b>${setupText('Change')}</b></summary>
+      <label for="region-currency">${setupText('Currency')}</label>
+      <select id="region-currency"><option value=""></option>${choices(Intl.supportedValuesOf?.('currency') || [], currency, (c) => `${c} · ${currencyName?.of(c) || c}`)}</select>
+      <label for="region-timezone">${setupText('Time zone')}</label>
+      <select id="region-timezone">${choices(['UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])], timezone, (z) => z.replaceAll('_', ' '))}</select>
+    </details>
     <div id="region-upi" ${supportsUpi(currency) ? '' : 'hidden'}>
       <label for="u">${setupText('UPI id')} <span class="mute">${setupText('(optional, for Scan to pay)')}</span></label>
       <input id="u" autocapitalize="none" placeholder="${setupText('name@bank')}" value="${esc(upiVpa)}">
@@ -574,12 +694,16 @@ function regionFields({ country, currency, timezone, upiVpa }) {
 
 function bindRegionFields() {
   const currency = $('region-currency');
-  const showUpi = () => { $('region-upi').hidden = !supportsUpi(currency.value); };
-  $('region-country').onchange = (event) => {
-    currency.value = suggestCurrency(event.target.value.trim().toUpperCase());
-    showUpi();
+  const show = () => {
+    $('region-upi').hidden = !supportsUpi(currency.value);
+    $('region-summary').textContent = regionSummary(currency.value, $('region-timezone').value);
   };
-  currency.oninput = showUpi;
+  $('region-country').onchange = (event) => {
+    currency.value = suggestCurrency(event.target.value);
+    show();
+  };
+  currency.onchange = show;
+  $('region-timezone').onchange = show;
 }
 
 function readRegionFields() {
@@ -587,31 +711,59 @@ function readRegionFields() {
     timezone: $('region-timezone').value, upiVpa: $('u').value };
 }
 
-function renderSetup(message, v = {}) {
+function renderSetup(message, v = {}, step = 1) {
   const country = suggestRegion(navigator.languages);
   const region = { country, currency: suggestCurrency(country), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, ...v };
   $('app').innerHTML = `
-  <form class="login" id="sf" lang="${setupLanguage}" novalidate>
-    <img src="../assets/logo.png" alt="">
-    <h1 class="center">${setupText('Create your account')}</h1>
-    <p class="mute center">${setupText('No server needed. Your menu and sales stay on this phone. You can connect a restaurant server later and your sales will be sent to it.')}</p>
+  <form class="login onboard" id="sf" lang="${setupLanguage}" novalidate>
+    <div class="dots" aria-hidden="true"><i class="on"></i><i></i></div>
+    <img class="art" src="../assets/onboarding/till.svg" alt="">
     ${message ? `<div class="note bad" role="alert">${esc(setupText(message))}</div>` : ''}
-    <label for="n">${setupText('Your name')}</label>
-    <input id="n" autocomplete="name" value="${esc(v.name)}">
-    <label for="e">Email <span class="mute">${setupText('(optional)')}</span></label>
-    <input id="e" type="email" autocomplete="email" autocapitalize="none" value="${esc(v.email)}">
-    <label for="r">${setupText('Restaurant or shop name')}</label>
-    <input id="r" value="${esc(v.restaurant)}">
-    ${regionFields(region)}
-    <label for="p">Password <span class="mute">${setupText('(at least 6 characters)')}</span></label>
-    <input id="p" type="password" autocomplete="new-password">
-    <button class="btn block mt" id="go" type="submit">${setupText('Create account and start')}</button>
-    <p class="center mt"><a href="#" id="back" class="mute">${setupText('I already have a server')}</a></p>
+    <div id="step1">
+      <h1 class="center">${setupText('Your place')}</h1>
+      <label for="r">${setupText('Restaurant or shop name')}</label>
+      <input id="r" autocomplete="organization" value="${esc(v.restaurant)}">
+      ${regionFields(region)}
+      <button class="btn block mt" id="next" type="button">${setupText('Continue')}</button>
+      <p class="center mt"><a href="#" id="back" class="mute">${setupText('I already have a server')}</a></p>
+      <p class="center"><a href="#" id="from-backup" class="mute">${setupText('Restore from a backup')}</a></p>
+    </div>
+    <div id="step2" hidden>
+      <h1 class="center">${setupText('Create your account')}</h1>
+      <label for="n">${setupText('Your name')}</label>
+      <input id="n" autocomplete="name" value="${esc(v.name)}">
+      <label for="p">Password <span class="mute">${setupText('(at least 6 characters)')}</span></label>
+      <input id="p" type="password" autocomplete="new-password">
+      <label for="e">Email <span class="mute">${setupText('(optional)')}</span></label>
+      <input id="e" type="email" autocomplete="email" autocapitalize="none" value="${esc(v.email)}">
+      <button class="btn block mt" id="go" type="submit">${setupText('Create account and start')}</button>
+      <p class="center mt"><a href="#" id="prev" class="mute">${setupText('Back')}</a></p>
+    </div>
   </form>`;
+  const show = (n) => {
+    step = n;
+    $('step1').hidden = n !== 1;
+    $('step2').hidden = n !== 2;
+    document.querySelectorAll('.dots i').forEach((dot, i) => dot.classList.toggle('on', i < n));
+    window.scrollTo(0, 0);
+  };
+  const next = () => {
+    // The first step's answers are checked here, not after the whole form.
+    const missing = !$('r').value.trim() ? ['r', 'Enter the name of your restaurant or shop.']
+      : !$('region-country').value ? ['region-country', 'Choose a country'] : null;
+    if (!missing) return show(2);
+    toast(setupText(missing[1]), 4000);
+    $(missing[0]).focus();
+  };
+  $('next').onclick = next;
+  $('prev').onclick = (e) => (e.preventDefault(), show(1));
   $('back').onclick = (e) => (e.preventDefault(), renderLogin());
   bindRegionFields();
+  $('from-backup').onclick = (e) => (e.preventDefault(), renderRestoreSetup());
+  show(step);
   $('sf').onsubmit = async (ev) => {
     ev.preventDefault();
+    if (step === 1) return next();
     const vals = { name: $('n').value, email: $('e').value, restaurant: $('r').value, ...readRegionFields() };
     try {
       S.snap = await createLocalAccount({ ...vals, password: $('p').value });
@@ -622,7 +774,7 @@ function renderSetup(message, v = {}) {
       S.note = null;
       render();
     } catch (e) {
-      renderSetup(e.message, vals);
+      renderSetup(e.message, vals, 2);
     }
   };
 }
@@ -641,24 +793,46 @@ function renderUnlock(message) {
   </form>`;
   $('forgot').onclick = async (e) => {
     e.preventDefault();
-    const n = (await sales.all()).length;
+    if (!(await managerOK('Erase this phone: the account, the menu and every sale on it.'))) return;
+    const n = await sales.count();
     const t = prompt(`This erases the account, the menu and ${n} sale${n === 1 ? '' : 's'} on this phone, because the password cannot be recovered. Type ERASE to continue.`);
     if (t === null || t.trim().toUpperCase() !== 'ERASE') return;
+    // Keep a copy first. It stays locked with the old password, so this screen gives nobody the data.
+    const np = plugins().NativePrinter;
+    if (np?.saveBackup && (await kv.get('backupKey'))) {
+      try {
+        const r = await np.saveBackup({ name: `orderrestro-before-erase-${Date.now()}.json`, prefix: 'orderrestro-before-erase-', text: await backupText(await readEverything()), keep: 3 });
+        alert(`A locked copy was saved to ${r.location}. It opens with the old password if you remember it.`);
+      } catch {
+        if (!confirm('A copy could not be saved. Erase anyway?')) return;
+      }
+    }
     await eraseLocalAccount();
     S.snap = null;
     S.unlocked = false;
     renderSetup();
   };
-  $('srv').onclick = (e) => (e.preventDefault(), renderLogin());
+  $('srv').onclick = async (e) => {
+    e.preventDefault();
+    try {
+      if (await managerOK('Sign this phone in to a server: it replaces the menu on this phone.')) renderLogin();
+    } catch (e) {
+      toast(e.message || 'Could not sign in to server.', 5000);
+    }
+  };
   $('uf').onsubmit = async (ev) => {
     ev.preventDefault();
-    if (!(await checkLocalPassword($('p').value))) return renderUnlock('That password is not right.');
-    S.unlocked = true;
-    // The owner password opens the phone as the owner: a manager for approvals.
-    if (staffOn()) S.who = { id: 'owner', name: (S.snap && S.snap.user && S.snap.user.name) || 'Owner', manager: true };
-    S.snap = await kv.get('snapshot');
-    if (!S.snap) return renderLogin();
-    render();
+    try {
+      if (!(await checkLocalPassword($('p').value))) return renderUnlock('That password is not right.');
+      S.unlocked = true;
+      // The owner password opens the phone as the owner: a manager for approvals.
+      if (staffOn()) S.who = { id: 'owner', name: (S.snap && S.snap.user && S.snap.user.name) || 'Owner', manager: true };
+      S.snap = await kv.get('snapshot');
+      if (!S.snap) return renderLogin();
+      render();
+    } catch (e) {
+      renderUnlock(e.message || 'Could not unlock.');
+    }
   };
 }
 
@@ -690,17 +864,33 @@ function dishSheet(item, message) {
        <label for="dpr">Price${currencyLabel()}</label><input id="dpr" type="number" inputmode="decimal" min="0" step="0.01" value="${item ? esc(item.price) : ''}">
        <label for="dc">Category <span class="mute">(optional)</span></label>
        <input id="dc" list="cl" value="${esc(cur)}" placeholder="Starters, Drinks…"><datalist id="cl">${cats.map((c) => `<option value="${esc(c.name)}">`).join('')}</datalist>
-       <label for="dt">Tax included in price (%)</label><input id="dt" type="number" inputmode="decimal" min="0" max="100" value="${item ? esc(item.taxRate) : 0}">
+       <label for="dt">${S.snap.branch.taxMode === 'EXCLUSIVE' ? 'Tax added on top (%)' : 'Tax included in price (%)'}</label><input id="dt" type="number" inputmode="decimal" min="0" max="100" value="${item ? esc(item.taxRate) : 0}">
        <label class="chk"><input id="dv" type="checkbox" ${!item || item.isVeg ? 'checked' : ''}> Vegetarian</label>
        <label for="dst">Stock <span class="mute">(optional)</span></label><input id="dst" type="number" inputmode="numeric" min="0" step="1" value="${item && item.stock != null ? esc(item.stock) : ''}" placeholder="Leave empty to not count">
        <small class="mute">With a number, each sale takes one off and the dish switches itself off at 0.</small>
        <label class="chk"><input id="dso" type="checkbox" ${item && item.soldOut ? 'checked' : ''}> Sold out for now</label>
        <label for="dh">Half portion price${currencyLabel()} <span class="mute">(optional)</span></label><input id="dh" type="number" inputmode="decimal" min="0" step="0.01" value="${item && item.halfPrice != null ? esc(item.halfPrice) : ''}" placeholder="Leave empty if there is no half">
        <label for="dad">Add-ons <span class="mute">(optional, one per line: Extra cheese = 30)</span></label><textarea id="dad" rows="3" placeholder="Extra cheese = 30&#10;No onion">${esc(addOnsText(item))}</textarea>
+       <label for="dph">Photo <span class="mute">(optional)</span></label>
+       <div class="searchrow">${item && item.image ? `<img class="ph sm" src="${esc(item.image)}" alt="">` : ''}<input id="dph" type="file" accept="image/*">${item && item.image ? '<button class="btn line" id="dphx" type="button">Remove</button>' : ''}</div>
        <label for="dbc">Barcode <span class="mute">(optional, for scanning)</span></label><div class="searchrow"><input id="dbc" inputmode="numeric" value="${esc((item && item.barcode) || '')}" autocomplete="off">${plugins().BarcodeScanner ? '<button class="btn ghost" id="dbcs" type="button">Scan</button>' : ''}</div>
      </div>
      <footer>${item ? '<button class="btn line" id="dd">Delete</button>' : ''}<button class="btn" id="ds">Save</button></footer>`,
     (p) => {
+      let image; // undefined keeps the current photo
+      p.querySelector('#dph').onchange = async (e) => {
+        try {
+          image = e.target.files[0] ? await shrinkImage(e.target.files[0]) : undefined;
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+      const dphx = p.querySelector('#dphx');
+      if (dphx) dphx.onclick = () => {
+        image = '';
+        dphx.parentElement.querySelector('img')?.remove();
+        dphx.remove();
+      };
       const dbcs = p.querySelector('#dbcs');
       if (dbcs)
         dbcs.onclick = async () => {
@@ -717,8 +907,8 @@ function dishSheet(item, message) {
         };
       p.querySelector('#ds').onclick = async () => {
         try {
-          if (!(await managerOK(item ? `Change ${item.name} on the menu.` : 'Add a dish to the menu.'))) return;
-          S.snap = await upsertDish(S.snap, { id: item && item.id, name: $('dn').value, price: $('dpr').value, taxRate: $('dt').value, isVeg: $('dv').checked, categoryName: $('dc').value, stock: $('dst').value, soldOut: $('dso').checked && !(item && item.stock === 0 && Number($('dst').value) > 0), halfPrice: $('dh').value, barcode: $('dbc').value, addOns: $('dad').value });
+          if (!(await managerOK(item ? tr('Change {name} on the menu.', { name: item.name }) : tr('Add a dish to the menu.')))) return;
+          S.snap = await upsertDish(S.snap, { id: item && item.id, name: $('dn').value, price: $('dpr').value, taxRate: $('dt').value, isVeg: $('dv').checked, categoryName: $('dc').value, stock: $('dst').value, soldOut: $('dso').checked && !(item && item.stock === 0 && Number($('dst').value) > 0), halfPrice: $('dh').value, barcode: $('dbc').value, addOns: $('dad').value, image });
           closeSheet();
           S.note = null;
           render();
@@ -729,12 +919,16 @@ function dishSheet(item, message) {
       const del = p.querySelector('#dd');
       if (del)
         del.onclick = async () => {
-          if (!confirm(`Delete ${item.name} from the menu? Past sales keep it.`)) return;
-          if (!(await managerOK(`Delete ${item.name} from the menu.`))) return;
-          S.snap = await removeDish(S.snap, item.id);
-          for (const [k, l] of S.cart) if (l.item.id === item.id) S.cart.delete(k);
-          closeSheet();
-          render();
+          try {
+            if (!confirm(tr('Delete {name} from the menu? Past sales keep it.', { name: item.name }))) return;
+            if (!(await managerOK(tr('Delete {name} from the menu.', { name: item.name })))) return;
+            S.snap = await removeDish(S.snap, item.id);
+            for (const [k, l] of S.cart) if (l.item.id === item.id) S.cart.delete(k);
+            closeSheet();
+            render();
+          } catch (e) {
+            dishSheet(item, e.message);
+          }
         };
     },
   );
@@ -861,7 +1055,7 @@ function shell() {
   <main class="view" id="view"></main>
   <div id="barwrap"></div>
   <nav class="nav" aria-label="Sections">
-    ${tabs.map(([k, label, icon]) => `<button data-tab="${k}" ${S.view === k ? 'aria-current="page"' : ''}>${icon}<span>${label}${k === 'sales' && S.pending ? ` <span class="badge">${S.pending}</span>` : ''}${k === 'kitchen' && S.pendingEvents + S.failedEvents ? ` <span class="badge">${S.pendingEvents + S.failedEvents}</span>` : ''}${k === 'sync' && S.failedBooks ? ` <span class="badge">${S.failedBooks}</span>` : ''}</span></button>`).join('')}
+    ${tabs.map(([k, label, icon]) => `<button data-tab="${k}" ${S.view === k ? 'aria-current="page"' : ''}>${icon}<span>${label}${k === 'sales' && S.pending && !S.snap.local ? ` <span class="badge">${S.pending}</span>` : ''}${k === 'kitchen' && S.pendingEvents + S.failedEvents ? ` <span class="badge">${S.pendingEvents + S.failedEvents}</span>` : ''}${k === 'sync' && S.failedBooks ? ` <span class="badge">${S.failedBooks}</span>` : ''}</span></button>`).join('')}
   </nav>`;
   document.querySelectorAll('[data-tab]').forEach((b) => (b.onclick = () => go(b.dataset.tab)));
   if ($('who')) $('who').onclick = switchUser;
@@ -906,7 +1100,7 @@ async function refreshBadges() {
   S.bookingsToday = (await reservations.all()).filter((b) => heldSoon(b, new Date(), 24 * 60) && new Date(b.reservedAt).toDateString() === new Date().toDateString() && b.status !== 'ARRIVED').length;
 }
 async function refreshPending() {
-  S.pending = (await sales.pending()).length;
+  S.pending = await sales.countStatus('pending');
   // Kitchen records (and attendance) and table bookings also wait for the server; the phone must say so.
   const all = await events.all();
   const kitchenEv = all.filter((e) => !BOOK_KIND[e.kind]);
@@ -925,7 +1119,10 @@ async function render() {
   if (!S.restored) await restoreCurrent();
   await refreshPending();
   await refreshBadges();
+  S.photos = (await kv.get('photos')) || {};
+  S.popular = popularDishes(await sales.newest(300));
   shell();
+  $('app').classList.toggle('has-side', S.view === 'sell');
   ({ sell: viewSell, tables: viewTables, menu: viewMenu, sales: viewSales, sync: viewSync, kitchen: viewKitchen, shift: viewShift })[S.view]();
 }
 
@@ -966,16 +1163,21 @@ function pinPrompt({ title, hint = '', managerOnly = false }) {
     setTimeout(() => input.focus(), 30);
     box.querySelector('form').onsubmit = async (ev) => {
       ev.preventDefault();
-      const lock = lockState(await kv.get('pinTries'));
-      const say = (t) => ((err.textContent = t), (err.hidden = false), (input.value = ''), input.focus());
-      if (lock.locked) return say(`Too many wrong PINs. Try again in ${lock.waitSeconds} s.`);
-      const who = await whoHasPin(S.staff, input.value);
-      if (!who || (managerOnly && !who.manager)) {
-        await kv.set('pinTries', afterWrong(await kv.get('pinTries')));
-        return say(who ? `${who.name} is not a manager. A manager has to enter their PIN.` : 'That PIN is not right.');
+      try {
+        const lock = lockState(await kv.get('pinTries'));
+        const say = (t) => ((err.textContent = t), (err.hidden = false), (input.value = ''), input.focus());
+        if (lock.locked) return say(`Too many wrong PINs. Try again in ${lock.waitSeconds} s.`);
+        const who = await whoHasPin(S.staff, input.value);
+        if (!who || (managerOnly && !who.manager)) {
+          await kv.set('pinTries', afterWrong(await kv.get('pinTries')));
+          return say(who ? `${who.name} is not a manager. A manager has to enter their PIN.` : 'That PIN is not right.');
+        }
+        await kv.set('pinTries', afterRight());
+        done(who);
+      } catch (e) {
+        const say = (t) => ((err.textContent = t), (err.hidden = false), (input.value = ''), input.focus());
+        say(e.message || 'PIN check failed.');
       }
-      await kv.set('pinTries', afterRight());
-      done(who);
     };
   });
 }
@@ -1006,25 +1208,30 @@ function renderPinLock(message) {
   if ($('owner')) $('owner').onclick = (e) => (e.preventDefault(), (S.ownerUnlock = true), renderUnlock());
   $('pl').onsubmit = async (ev) => {
     ev.preventDefault();
-    const lock = lockState(await kv.get('pinTries'));
-    if (lock.locked) return renderPinLock(`Too many wrong PINs. Try again in ${lock.waitSeconds} s.`);
-    const who = await whoHasPin(S.staff, $('pin').value);
-    if (!who) {
-      await kv.set('pinTries', afterWrong(await kv.get('pinTries')));
-      return renderPinLock('That PIN is not right.');
+    try {
+      const lock = lockState(await kv.get('pinTries'));
+      if (lock.locked) return renderPinLock(tr('Too many wrong PINs. Try again in {seconds} s.', { seconds: lock.waitSeconds }));
+      const who = await whoHasPin(S.staff, $('pin').value);
+      if (!who) {
+        await kv.set('pinTries', afterWrong(await kv.get('pinTries')));
+        return renderPinLock('That PIN is not right.');
+      }
+      await kv.set('pinTries', afterRight());
+      S.who = { id: who.id, name: who.name, manager: !!who.manager, serverId: who.serverId };
+      S.unlocked = true;
+      S.lastTouch = Date.now();
+      S.note = { text: tr('Hello {name}.', { name: who.name }) };
+      render();
+    } catch (e) {
+      toast(e.message || 'Could not unlock.', 5000);
     }
-    await kv.set('pinTries', afterRight());
-    S.who = { id: who.id, name: who.name, manager: !!who.manager, serverId: who.serverId };
-    S.unlocked = true;
-    S.lastTouch = Date.now();
-    S.note = { text: `Hello ${who.name}.` };
-    render();
   };
 }
 
 async function switchUser() {
   await flushPersist();
   S.who = null;
+  S.ownerUnlock = false; // the owner-password bypass ends with that person
   S.cart = new Map();
   S.orderId = null;
   S.restored = false;
@@ -1057,7 +1264,14 @@ async function staffSheet(message) {
     (p) => {
       if (p.querySelector('#al')) {
         p.querySelector('#al').value = String(S.autoLockMin || 0);
-        p.querySelector('#al').onchange = async (e) => ((S.autoLockMin = Number(e.target.value)), await kv.set('autoLockMin', S.autoLockMin));
+        p.querySelector('#al').onchange = async (e) => {
+          try {
+            S.autoLockMin = Number(e.target.value);
+            await kv.set('autoLockMin', S.autoLockMin);
+          } catch (e) {
+            toast(e.message || 'Could not save auto-lock setting.', 5000);
+          }
+        };
       }
       if (p.querySelector('#addp')) p.querySelector('#addp').onclick = () => personSheet(null);
       p.querySelectorAll('[data-p]').forEach((b) => (b.onclick = () => personSheet(rows.find((r) => r.id === b.dataset.p))));
@@ -1090,12 +1304,16 @@ function personSheet(person, message, draft = {}) {
       const tg = p.querySelector('#toggle');
       if (tg)
         tg.onclick = async () => {
-          const mgrsLeft = S.staff.filter((x) => x.id !== person.id && x.manager && x.active !== false).length;
-          if (person.active !== false && person.manager && !mgrsLeft && S.staff.some((x) => x.id !== person.id && x.active !== false)) return personSheet(person, 'Keep at least one manager switched on.', { name, manager });
-          S.staff = S.staff.map((x) => (x.id === person.id ? { ...x, active: x.active === false } : x));
-          await saveStaff();
-          booksDirty = true;
-          staffSheet({ text: `${person.name} switched ${person.active === false ? 'on' : 'off'}.` });
+          try {
+            const mgrsLeft = S.staff.filter((x) => x.id !== person.id && x.manager && x.active !== false).length;
+            if (person.active !== false && person.manager && !mgrsLeft && S.staff.some((x) => x.id !== person.id && x.active !== false)) return personSheet(person, 'Keep at least one manager switched on.', { name, manager });
+            S.staff = S.staff.map((x) => (x.id === person.id ? { ...x, active: x.active === false } : x));
+            await saveStaff();
+            booksDirty = true;
+            staffSheet({ text: `${person.name} switched ${person.active === false ? 'on' : 'off'}.` });
+          } catch (e) {
+            toast(e.message || 'Could not update staff.', 5000);
+          }
         };
       p.querySelector('#pf').onsubmit = async (ev) => {
         ev.preventDefault();
@@ -1144,6 +1362,7 @@ function setupSteps() {
   const snap = S.snap;
   return [
     { key: 'menu', done: snap.items.length > 0, title: 'Add your dishes', hint: 'Name, price and tax. You can change them any time.', go: 'menu' },
+    { key: 'bill', done: !!localStorage.getItem('orderrestro.billed'), title: 'Make your first bill', hint: 'Tap a dish, then Charge. You can refund a practice bill under Sales.', go: 'sell' },
     { key: 'tables', done: snap.floors.some((f) => f.tables.length > 0), title: 'Add your tables', hint: 'Optional. Skip it if you only sell takeaway.', go: 'tables' },
     { key: 'printer', done: !!savedPrinter(), title: 'Choose a Bluetooth printer', hint: 'Optional. For bills and KOTs.', go: 'sync' },
     { key: 'server', done: false, title: 'Connect a server later', hint: 'Optional. Sales and bookings are sent to it, and the menu comes back.', go: 'sync', last: true },
@@ -1152,7 +1371,7 @@ function setupSteps() {
 function setupCard() {
   if (!S.snap.local || S.setupDismissed) return '';
   const steps = setupSteps();
-  if (steps[0].done && steps[1].done && steps[2].done) return '';
+  if (steps.every((st) => st.done || st.last)) return '';
   // Selling is the job: once there is a dish, the checklist shrinks to one line so the menu starts at the top.
   if (steps[0].done && !S.setupOpen) {
     const left = steps.filter((st) => !st.done && !st.last).length;
@@ -1162,14 +1381,30 @@ function setupCard() {
     <ol>${steps
       .map((st, i) => `<li><button data-setup="${st.go}" aria-label="${esc(st.title)}${st.done ? ', done' : ''}">
         <span class="n ${st.done ? 'ok' : ''}" aria-hidden="true">${st.done ? '&#10003;' : i + 1}</span><span class="t"><b>${esc(st.title)}</b><small>${esc(st.hint)}</small></span></button></li>`)
-      .join('')}</ol></section>`;
+      .join('')}</ol><p class="setup-help"><a href="https://orderrestro.nodedr.com/docs" target="_blank" rel="noopener">How to set up and print</a></p></section>`;
+}
+
+const SAMPLE_CATEGORY = 'Sample dishes';
+const SAMPLES = [['Sample: Tea', 20], ['Sample: Sandwich', 60], ['Sample: Thali', 120], ['Sample: Cold drink', 40]];
+async function addSampleDishes() {
+  for (const [name, price] of SAMPLES) S.snap = await upsertDish(S.snap, { name, price, taxRate: 0, isVeg: true, categoryName: SAMPLE_CATEGORY });
+  toast('Sample dishes added. Remove them under Menu before you open.');
+  viewSell();
 }
 function bindSetup() {
   document.querySelectorAll('[data-setup]').forEach((b) => (b.onclick = () => go(b.dataset.setup)));
   const o = document.getElementById('setup-open');
   if (o) o.onclick = () => ((S.setupOpen = true), viewSell());
   const h = document.getElementById('setup-hide');
-  if (h) h.onclick = async () => ((S.setupDismissed = true), await kv.set('setupDismissed', 1), viewSell());
+  if (h) h.onclick = async () => {
+    try {
+      S.setupDismissed = true;
+      await kv.set('setupDismissed', 1);
+      viewSell();
+    } catch (e) {
+      toast(e.message || 'Could not dismiss setup.', 5000);
+    }
+  };
 }
 
 function pauseLabel(item) {
@@ -1224,39 +1459,70 @@ async function refreshLinkedPauses() {
   }
 }
 
+function shownDishes() {
+  const q = S.q.trim().toLowerCase();
+  const popular = S.category === 'popular' && !q ? S.popular : null;
+  const list = S.snap.items.filter((i) => (S.category === 'all' || (popular ? popular.includes(i.id) : i.categoryId === S.category) || (S.category === 'popular' && q)) && (!q || i.name.toLowerCase().includes(q)));
+  return popular ? list.sort((a, b) => popular.indexOf(a.id) - popular.indexOf(b.id)) : list;
+}
+
+function dishGrid() {
+  const pictures = localStorage.getItem('orderrestro.photos') !== '0';
+  const picture = (i) => (pictures ? i.image || S.photos?.[i.id]?.data : null);
+  return shownDishes().map((i) => `<button class="dish${qtyOf(i.id) ? ' in' : ''}" data-add="${esc(i.id)}" ${i.sellOffline && !i.soldOut ? '' : 'disabled'}>
+          ${picture(i) ? `<img class="ph" src="${esc(picture(i))}" alt="">` : ''}
+          <b><span class="veg ${i.isVeg ? '' : 'nv'}" role="img" aria-label="${i.isVeg ? 'Veg' : 'Non-veg'}"></span>${esc(i.name)}</b>
+          <span>${money(i.price)}${i.halfPrice != null ? ` <small>/ half ${money(i.halfPrice)}</small>` : ''}</span>${qtyOf(i.id) ? `<strong class="cnt"><span class="sr">In cart: </span>&times;${qtyOf(i.id)}</strong>` : ''}
+          ${allergenNotice(i)}
+          ${i.soldOut ? '<small>Sold out</small>' : i.sellOffline ? (i.stock != null && i.stock <= 5 ? `<small>${i.stock} left</small>` : needsChoice(i) ? '<small>Choose options</small>' : '') : '<small>Combo: use the full app</small>'}
+          <small data-pause-label hidden></small>
+        </button>`).join('') || (S.snap.local && !S.snap.items.length ? '<div class="empty"><b>Your menu is empty</b><p class="mute">Add your first dish to start selling.</p><button class="btn" data-setup="menu">Add a dish</button><button class="btn ghost" id="samples">Try with sample dishes</button></div>' : '<p class="mute center mt empty">Nothing matches.</p>');
+}
+
+function bindDishes() {
+  document.querySelectorAll('[data-add]').forEach((b) => (b.onclick = () => tapDish(S.snap.items.find((i) => i.id === b.dataset.add))));
+  refreshDishButtons();
+}
+
+function paintDishes() {
+  const grid = document.querySelector('#view .dishes');
+  if (!grid) return;
+  grid.innerHTML = dishGrid();
+  bindSetup();
+  bindDishes();
+}
+
 function viewSell() {
   const { categories, items } = S.snap;
-  const q = S.q.trim().toLowerCase();
-  const shown = items.filter((i) => (S.category === 'all' || i.categoryId === S.category) && (!q || i.name.toLowerCase().includes(q)));
+  const chipScroll = document.querySelector('#view .chips')?.scrollLeft || 0;
   $('view').innerHTML = `
+    ${backToFullApp()}
     ${setupCard()}
     ${S.orderId || S.table ? `<div class="note" role="status">${S.type === 'DINE_IN' ? `Dine in${S.table ? ` &middot; <b>${esc(S.table)}</b>` : ''}` : 'Takeaway'}${cartCount() ? ' &middot; saved automatically' : ''}</div>` : ''}
     ${items.length ? `<div class="searchrow"><input class="search" id="q" type="search" enterkeyhint="go" placeholder="Search, or type / scan a barcode" value="${esc(S.q)}" aria-label="Search the menu or enter a barcode">${plugins().BarcodeScanner ? '<button class="btn ghost" id="scan" type="button" aria-label="Scan a barcode with the camera">Scan</button>' : ''}</div>` : ''}
     <div class="chips" role="group" aria-label="Categories" ${items.length ? '' : 'hidden'}>
       <button class="chip" data-cat="all" aria-pressed="${S.category === 'all'}">All</button>
+      ${S.popular?.length ? `<button class="chip" data-cat="popular" aria-pressed="${S.category === 'popular'}">&#9733; Popular</button>` : ''}
       ${categories.map((c) => `<button class="chip" data-cat="${esc(c.id)}" aria-pressed="${S.category === c.id}">${esc(c.name)}</button>`).join('')}
     </div>
-    <div class="grid dishes">
-      ${shown.map((i) => `<button class="dish${qtyOf(i.id) ? ' in' : ''}" data-add="${esc(i.id)}" ${i.sellOffline && !i.soldOut ? '' : 'disabled'}>
-          <b><span class="veg ${i.isVeg ? '' : 'nv'}"></span>${esc(i.name)}</b>
-          <span>${money(i.price)}${i.halfPrice != null ? ` <small>/ half ${money(i.halfPrice)}</small>` : ''}</span>${qtyOf(i.id) ? `<strong class="cnt"><span class="sr">In cart: </span>&times;${qtyOf(i.id)}</strong>` : ''}
-          ${allergenNotice(i)}
-          ${i.soldOut ? '<small>Sold out</small>' : i.sellOffline ? (i.stock != null && i.stock <= 5 ? `<small>${i.stock} left</small>` : needsChoice(i) ? '<small>Choose options</small>' : '') : '<small>Combo: use the full app</small>'}
-          <small data-pause-label hidden></small>
-        </button>`).join('') || (S.snap.local && !S.snap.items.length ? '<div class="empty"><b>Your menu is empty</b><p class="mute">Add your first dish to start selling.</p><button class="btn" data-setup="menu">Add a dish</button></div>' : '<p class="mute center mt empty">Nothing matches.</p>')}
-    </div>`;
+    <div class="grid dishes">${dishGrid()}</div>`;
   bindSetup();
+  if ($('samples')) $('samples').onclick = addSampleDishes;
+  if ($('fullapp')) $('fullapp').onclick = () => {
+    localStorage.removeItem('orderrestro.borrowed');
+    plugins().ServerLink?.setMode({ mode: 'app' });
+  };
   if ($('q')) {
+    // Only the grid changes while typing: rebuilding the field breaks composing keyboards (Hindi, Japanese, Chinese).
     $('q').oninput = (e) => {
       S.q = e.target.value;
-      viewSell();
-      $('q').focus();
-      $('q').setSelectionRange(S.q.length, S.q.length);
+      paintDishes();
     };
     // Enter: an exact barcode/SKU (what a USB or Bluetooth scanner types), else the only dish that matches.
     $('q').onkeydown = (e) => {
       if (e.key !== 'Enter') return;
       e.preventDefault();
+      const shown = shownDishes();
       const hit = findByCode(S.snap.items, S.q) || (shown.length === 1 ? shown[0] : null);
       if (!hit) return toast(S.q.trim() ? `Nothing on the menu has the code or name "${S.q.trim()}".` : 'Type a dish name or a barcode.');
       S.q = '';
@@ -1264,9 +1530,14 @@ function viewSell() {
     };
   }
   if ($('scan')) $('scan').onclick = scanBarcode;
-  document.querySelectorAll('[data-cat]').forEach((b) => (b.onclick = () => ((S.category = b.dataset.cat), viewSell())));
-  document.querySelectorAll('[data-add]').forEach((b) => (b.onclick = () => tapDish(S.snap.items.find((i) => i.id === b.dataset.add))));
-  refreshDishButtons();
+  const chips = document.querySelector('#view .chips');
+  chips.scrollLeft = chipScroll;
+  chips.querySelectorAll('[data-cat]').forEach((b) => (b.onclick = () => {
+    S.category = b.dataset.cat;
+    chips.querySelectorAll('[data-cat]').forEach((c) => c.setAttribute('aria-pressed', String(c === b)));
+    paintDishes();
+  }));
+  bindDishes();
   renderBar();
 }
 
@@ -1283,7 +1554,7 @@ function tapDish(item) {
 function addLine(item, line, qty = 1) {
   const latest = S.snap.items.find((dish) => dish.id === item.id);
   if (activePauseUntil(latest)) return toast(pauseLabel(latest));
-  if (item.stock != null && qtyOf(item.id) + qty > item.stock) return toast(`Only ${item.stock} left in stock`);
+  if (item.stock != null && qtyOf(item.id) + qty > item.stock) return toast(tr('Only {count} left in stock', { count: item.stock }));
   const cur = S.cart.get(line.key) || { ...line, baseName: item.name, qty: 0 };
   cur.qty += qty;
   S.cart.set(line.key, cur);
@@ -1301,12 +1572,20 @@ function optionsSheet(item, picks = defaultPicks(item), errors = {}, qty = 1) {
      <div class="body">
        ${allergenNotice(item, Object.values(picks.chosen || {}).flat())}
        ${item.halfPrice != null ? `<fieldset class="opt"><legend>Portion</legend><div class="seg" role="group" aria-label="Portion">
-         <button type="button" data-portion="FULL" aria-pressed="${picks.portion !== 'HALF'}">Full &middot; ${money(item.price)}</button>
-         <button type="button" data-portion="HALF" aria-pressed="${picks.portion === 'HALF'}">Half &middot; ${money(item.halfPrice)}</button></div></fieldset>` : ''}
+         <button type="button" data-portion="FULL" aria-pressed="${picks.portion !== 'HALF'}">${tr('Full')} &middot; ${money(item.price)}</button>
+         <button type="button" data-portion="HALF" aria-pressed="${picks.portion === 'HALF'}">${tr('Half')} &middot; ${money(item.halfPrice)}</button></div></fieldset>` : ''}
        ${(item.options || [])
          .map((g) => {
            const single = g.max === 1;
-           const hint = g.min > 0 ? (single ? 'Choose one' : `Choose ${g.min}${g.max > g.min ? ` to ${g.max}` : ''}`) : `Optional${g.max < g.choices.length ? `, up to ${g.max}` : ''}`;
+           const hint = g.min > 0
+              ? single
+                ? tr('Choose one')
+                : g.max > g.min
+                  ? tr('Choose {min} to {max}', { min: g.min, max: g.max })
+                  : tr('Choose {min}', { min: g.min })
+              : g.max < g.choices.length
+                ? tr('Optional, up to {max}', { max: g.max })
+                : tr('Optional');
            return `<fieldset class="opt" aria-describedby="h-${esc(g.id)}"><legend>${esc(g.name)} <small id="h-${esc(g.id)}" class="mute">${hint}</small></legend>
              ${errors[g.id] ? `<p class="note bad" role="alert">${esc(errors[g.id])}</p>` : ''}
              ${g.choices
@@ -1316,7 +1595,7 @@ function optionsSheet(item, picks = defaultPicks(item), errors = {}, qty = 1) {
          .join('')}
        <div class="row mt"><span class="grow">Quantity</span><div class="qty"><button type="button" id="oqdown" aria-label="One less">&minus;</button><b>${qty}</b><button type="button" id="oqup" aria-label="One more">+</button></div></div>
      </div>
-     <footer><button class="btn block" id="oadd">${price != null ? `Add ${qty > 1 ? `${qty} &middot; ` : ''}${money(price * qty)}` : 'Add'}</button></footer>`,
+     <footer><button class="btn block" id="oadd">${price != null ? tr('Add {amount}', { amount: (qty > 1 ? `${qty} &middot; ` : '') + money(price * qty) }) : tr('Add')}</button></footer>`,
     (p) => {
       const read = () => {
         const chosen = {};
@@ -1380,10 +1659,35 @@ async function scanBarcode() {
 function renderBar() {
   persistSoon();
   const n = cartCount();
-  $('barwrap').innerHTML = n
+  const selling = S.view === 'sell';
+  $('app').classList.toggle('has-side', selling);
+  $('barwrap').innerHTML = (n
     ? `<div class="bar"><button class="btn" id="cartbtn"><span>View cart &middot; ${n} item${n > 1 ? 's' : ''}</span><span>${money(billOf().total)}</span></button></div>`
-    : '';
+    : '') + (selling ? sideCart(n) : '');
   $('cartbtn') && ($('cartbtn').onclick = openCart);
+  $('sidecart') && ($('sidecart').onclick = openCart);
+  $('sidepay') && ($('sidepay').onclick = () => (openCart(), $('charge')?.click()));
+  document.querySelectorAll('[data-side]').forEach((b) => (b.onclick = async () => {
+    try {
+      const [key, by] = [b.dataset.side.slice(1), b.dataset.side[0] === '+' ? 1 : -1];
+      const l = S.cart.get(key);
+      if (!l) return;
+      const stock = S.snap.items.find((i) => i.id === l.item.id)?.stock; // a reopened order's line has no stock of its own
+      if (by > 0 && stock != null && qtyOf(l.item.id) >= stock) return toast(`Only ${stock} left in stock`);
+      if (by < 0 && l.sent && l.qty <= l.sent && !(await managerOK(tr('Cancel 1 × {name}: the kitchen already has it.', { name: l.item.name })))) return;
+      l.qty += by;
+      viewSell();
+    } catch (e) {
+      toast(e.message || 'Could not update cart.', 5000);
+    }
+  }));
+}
+
+/** The cart beside the menu on a tablet (hidden by CSS on phones). */
+function sideCart(n) {
+  return `<aside class="side" aria-label="Cart"><h2 style="font-size:1.1rem">Cart</h2>
+    <div class="lines">${cartLines().map((l) => `<div class="row"><div class="grow"><b>${esc(l.item.name)}</b><br><small>${money(l.item.price * l.qty)}</small></div><div class="qty"><button data-side="-${esc(l.key)}" aria-label="${esc(tr('One less {name}', { name: l.item.name }))}">&minus;</button><b>${l.qty}</b><button data-side="+${esc(l.key)}" aria-label="${esc(tr('One more {name}', { name: l.item.name }))}">+</button></div></div>`).join('') || '<p class="mute">Tap a dish to start an order.</p>'}</div>
+    ${n ? `<div class="tot big"><span>Total</span><span>${money(billOf().total)}</span></div><button class="btn ghost block" id="sidecart">Table, discount, kitchen&hellip;</button><button class="btn block mt" id="sidepay">Charge ${money(billOf().total)}</button>` : ''}</aside>`;
 }
 
 function openCart() {
@@ -1403,21 +1707,22 @@ function openCart() {
         ${S.type === 'DINE_IN' && tables.length ? `<label for="tb">Table</label><select id="tb"><option value="">No table</option>${tables.map((t) => `<option ${S.table === t.label ? 'selected' : ''}>${esc(t.label)}</option>`).join('')}</select>` : ''}
         <div style="margin-top:.6rem">${lines
           .map(
-            (l) => `<div class="row"><div class="grow"><b>${esc(l.item.name)}</b><br><small>${money(l.item.price)} each${l.sent ? ` &middot; ${l.sent} on a KOT` : ''}</small></div>
-            <div class="qty"><button data-dec="${esc(l.key)}" aria-label="One less ${esc(l.item.name)}">&minus;</button><b>${l.qty}</b><button data-inc="${esc(l.key)}" aria-label="One more ${esc(l.item.name)}">+</button></div>
+            (l) => `<div class="row"><div class="grow"><b>${esc(l.item.name)}</b><br><small>${tr('{amount} each', { amount: money(l.item.price) })}${l.sent ? ` &middot; ${tr('{count} on a KOT', { count: l.sent })}` : ''}</small></div>
+            <div class="qty"><button data-dec="${esc(l.key)}" aria-label="${esc(tr('One less {name}', { name: l.item.name }))}">&minus;</button><b>${l.qty}</b><button data-inc="${esc(l.key)}" aria-label="${esc(tr('One more {name}', { name: l.item.name }))}">+</button></div>
             <b style="min-width:5.5rem;text-align:right">${money(l.item.price * l.qty)}</b></div>
             ${allergenNotice(S.snap.items.find(i => i.id === l.item.id) || l.item, (l.mods || []).map(m => m.id))}
-            <div class="lnote">${S.noteOpen === l.key ? `<input data-note="${esc(l.key)}" maxlength="80" value="${esc(l.note || '')}" placeholder="e.g. no onion, less spicy" aria-label="Note for ${esc(l.item.name)}">` : `<button class="notebtn" data-opennote="${esc(l.key)}">${l.note ? `Note: ${esc(l.note)}` : '+ Add note'}</button>`}</div>`,
+            <div class="lnote">${S.noteOpen === l.key ? `<input data-note="${esc(l.key)}" maxlength="80" value="${esc(l.note || '')}" placeholder="e.g. no onion, less spicy" aria-label="${esc(tr('Note for {name}', { name: l.item.name }))}">` : `<button class="notebtn" data-opennote="${esc(l.key)}">${l.note ? tr('Note: {note}', { note: esc(l.note) }) : tr('+ Add note')}</button>`}</div>`,
           )
           .join('')}</div>
-        <label for="dp">Discount %</label><input id="dp" type="number" inputmode="decimal" min="0" max="${esc(S.snap.restaurant.maxManualDiscountPercent)}" value="${S.discountPercent || ''}" placeholder="0">
-        ${S.discountPercent > 0 ? `<label for="dr">Reason for the discount${S.snap.restaurant.requireDiscountReason ? '' : ' (optional)'}</label><input id="dr" maxlength="200" value="${esc(S.discountReason)}" ${S.snap.restaurant.requireDiscountReason ? 'required' : ''} autocomplete="off" enterkeyhint="done">` : ''}
+        <div class="pair"><div><label for="dp">Discount %</label><input id="dp" type="number" inputmode="decimal" min="0" max="${esc(S.snap.restaurant.maxManualDiscountPercent)}" value="${esc(S.discountPercent || '')}" placeholder="0"></div>
+        <div><label for="df">Discount amount${currencyLabel()}</label><input id="df" type="number" inputmode="decimal" min="0" value="${esc(bill.discountFlat || '')}" placeholder="0"></div></div>
+        ${S.discountPercent > 0 || S.discountFlat > 0 ? `<label for="dr">Reason for the discount${S.snap.restaurant.requireDiscountReason ? '' : ' (optional)'}</label><input id="dr" maxlength="200" value="${esc(S.discountReason)}" ${S.snap.restaurant.requireDiscountReason ? 'required' : ''} autocomplete="off" enterkeyhint="done">` : ''}
         ${S.scPct > 0 && can('offlineOptions') ? `<label class="chk mt"><input type="checkbox" id="sc" ${S.serviceCharge ? 'checked' : ''}> Service charge ${esc(S.scPct)}% <small class="mute">(only if the guest agrees)</small></label>` : ''}
         <div class="mt">
           <div class="tot"><span>Subtotal</span><span>${money(bill.subtotal)}</span></div>
           ${bill.discountAmount > 0 ? `<div class="tot"><span>Discount</span><span>-${money(bill.discountAmount)}</span></div>` : ''}
           ${bill.serviceCharge > 0 ? `<div class="tot"><span>Service charge (optional)</span><span>${money(bill.serviceCharge)}</span></div>` : ''}
-          ${bill.tax > 0 ? `<div class="tot mute"><span>${esc(S.snap.branch.taxLabel || 'Tax')} (included)</span><span>${money(bill.tax)}</span></div>` : ''}
+          ${bill.tax > 0 ? `<div class="tot mute"><span>${esc(S.snap.branch.taxLabel || 'Tax')}${S.snap.branch.taxMode === 'EXCLUSIVE' ? '' : ' (included)'}</span><span>${money(bill.tax)}</span></div>` : ''}
           <div class="tot big"><span>Total</span><span>${money(bill.total)}</span></div>
         </div>
         <div class="grid mt">
@@ -1437,9 +1742,20 @@ function openCart() {
       // One open order per table: never put two parties on one table by accident.
       const clash = e.target.value && tableTakenBy(await orders.all(), e.target.value, S.orderId);
       if (clash) {
-        toast(`${e.target.value} already has an open order (${clash.number}). Open it from Tables.`, 4000);
+        const label = e.target.value;
         e.target.value = S.table;
-        return;
+        if (!confirm(tr('{table} already has an open order ({number}). Put both on one bill?', { table: label, number: clash.number }))) return;
+        await flushPersist();
+        const mine = S.orderId ? await orders.get(S.orderId) : null;
+        const joined = mine ? mergeOrders(clash, mine) : clash;
+        await orders.put(joined);
+        if (mine) {
+          for (const k of await kots.all()) if (k.orderId === mine.id) await kots.put({ ...k, orderId: joined.id, tableLabel: label });
+          await orders.del(mine.id);
+        }
+        loadOrder(joined);
+        toast(tr('Tables joined on {label}', { label }));
+        return draw();
       }
       S.table = e.target.value;
       persistSoon();
@@ -1449,16 +1765,34 @@ function openCart() {
       el.oninput = () => (S.cart.get(el.dataset.note).note = el.value.trim());
       el.onblur = () => ((S.noteOpen = null), draw());
     });
-    root.querySelector('#kot').onclick = async () => (await sendToKitchen('bt'), draw());
-    root.querySelector('#kotpdf').onclick = async () => (await sendToKitchen('pdf'), draw());
+    root.querySelector('#kot').onclick = async () => {
+      try {
+        await sendToKitchen('bt');
+        draw();
+      } catch (e) {
+        toast(e.message || 'Could not send to kitchen.', 5000);
+      }
+    };
+    root.querySelector('#kotpdf').onclick = async () => {
+      try {
+        await sendToKitchen('pdf');
+        draw();
+      } catch (e) {
+        toast(e.message || 'Could not print kitchen PDF.', 5000);
+      }
+    };
     root.querySelector('#kotre') && (root.querySelector('#kotre').onclick = () => reprintLastKot('bt'));
     root.querySelector('#kotrepdf') && (root.querySelector('#kotrepdf').onclick = () => reprintLastKot('pdf'));
     root.querySelector('#hold').onclick = async () => {
-      await flushPersist();
-      resetCart();
-      closeSheet();
-      toast('Order held. Find it under Tables.');
-      render();
+      try {
+        await flushPersist();
+        resetCart();
+        closeSheet();
+        toast(tr('Order held. Find it under Tables.'));
+        render();
+      } catch (e) {
+        toast(e.message || 'Could not hold order.', 5000);
+      }
     };
     root.querySelector('#void').onclick = cancelOrderSheet;
     root.querySelectorAll('[data-inc]').forEach(
@@ -1467,7 +1801,7 @@ function openCart() {
           const l = S.cart.get(b.dataset.inc);
           const item = S.snap.items.find((i) => i.id === l.item.id);
           if (activePauseUntil(item)) return toast(pauseLabel(item));
-          if (item && item.stock != null && qtyOf(item.id) >= item.stock) return toast(`Only ${item.stock} left in stock`);
+          if (item && item.stock != null && qtyOf(item.id) >= item.stock) return toast(tr('Only {count} left in stock', { count: item.stock }));
           l.qty++;
           draw();
         }),
@@ -1477,7 +1811,7 @@ function openCart() {
         (b.onclick = async () => {
           const l = S.cart.get(b.dataset.dec);
           // Taking off a dish the kitchen already has is a cancellation: a manager says yes on a shared phone.
-          if (l.sent && l.qty <= l.sent && !(await managerOK(`Cancel 1 × ${l.item.name}: the kitchen already has it.`))) return;
+          if (l.sent && l.qty <= l.sent && !(await managerOK(tr('Cancel 1 × {name}: the kitchen already has it.', { name: l.item.name })))) return;
           l.qty--;
           draw();
         }),
@@ -1485,20 +1819,35 @@ function openCart() {
     const sc = root.querySelector('#sc');
     if (sc) sc.onchange = () => ((S.serviceCharge = sc.checked), draw());
     root.querySelector('#dp').onchange = async (e) => {
-      const max = Number(S.snap.restaurant.maxManualDiscountPercent) || 100;
+      const max = discountLimit(S.snap.restaurant.maxManualDiscountPercent);
       const want = Math.min(Math.max(Number(e.target.value) || 0, 0), max);
-      if (want > (S.discountPercent || 0) && !(await managerOK(`Give a ${want}% discount.`))) {
+      if (want > (S.discountPercent || 0) && !(await managerOK(tr('Give a {percent}% discount.', { percent: want })))) {
         e.target.value = S.discountPercent || '';
         return;
       }
       S.discountPercent = want;
       draw();
     };
+    root.querySelector('#df').onchange = async (e) => {
+      // A flat amount may not go past the percentage limit either.
+      const max = discountLimit(S.snap.restaurant.maxManualDiscountPercent);
+      const { subtotal } = billOf();
+      const cap = Math.max(0, Math.floor(subtotal * max) / 100 - (subtotal * (S.discountPercent || 0)) / 100);
+      const applied = billOf().discountFlat; // what is on the bill now, which may be less than was once approved
+      const want = Math.round(Math.min(Math.max(Number(e.target.value) || 0, 0), cap) * 100) / 100;
+      if (want > applied && !(await managerOK(`Take ${money(want)} off.`))) {
+        e.target.value = applied || '';
+        return;
+      }
+      S.discountFlat = want;
+      S.discountFlatBase = subtotal;
+      draw();
+    };
     const dr = root.querySelector('#dr');
     if (dr) dr.oninput = (e) => { S.discountReason = e.target.value; persistSoon(); };
     bindPrint(root, saleFrom('Bill', bill, [], 0), true);
     root.querySelector('#charge').onclick = () => {
-      if (S.discountPercent > 0 && S.snap.restaurant.requireDiscountReason && !S.discountReason.trim()) {
+      if ((S.discountPercent > 0 || S.discountFlat > 0) && S.snap.restaurant.requireDiscountReason && !S.discountReason.trim()) {
         toast('Add a reason for the discount first.', 3500);
         if (dr) dr.focus();
         return;
@@ -1552,9 +1901,9 @@ async function openPay() {
   const draw = async () => {
     if (finished || !panel.isConnected || stopPausedPayment()) return;
     if (savedSale && !editingSavedPayment) {
-      panel.innerHTML = `<header><h2>Finish saved sale</h2><button class="x" data-close aria-label="Close">&times;</button></header>
-        <div class="body"><p class="note" role="status">Payment for bill ${esc(savedSale.localNumber)} is already recorded. Finish saving it on this phone.</p></div>
-        <footer><button class="btn line" id="editpay">Edit payment details</button><button class="btn block" id="finish">Finish saved sale</button></footer>`;
+      panel.innerHTML = `<header><h2>${esc(matchText('finishSavedSale'))}</h2><button class="x" data-close aria-label="Close">&times;</button></header>
+        <div class="body" lang="${matchLanguage()}"><p class="note" role="status">${esc(matchText('savedPaymentNote', { number: savedSale.localNumber }))}</p></div>
+        <footer><button class="btn line" id="editpay">${esc(matchText('editPaymentDetails'))}</button><button class="btn block" id="finish">${esc(matchText('finishSavedSale'))}</button></footer>`;
       panel.querySelector('[data-close]').onclick = openCart;
       panel.querySelector('#editpay').onclick = () => { editingSavedPayment = true; draw(); };
       panel.querySelector('#finish').onclick = () => complete(
@@ -1575,25 +1924,26 @@ async function openPay() {
     if (finished || !panel.isConnected || stopPausedPayment()) return;
     const root = panel;
     root.innerHTML = `
-      <header><h2>Payment</h2><button class="x" data-close aria-label="Close">&times;</button></header>
-      <div class="body">
+      <header><h2>${esc(matchText('paymentTitle'))}</h2><button class="x" data-close aria-label="Close">&times;</button></header>
+      <div class="body" lang="${matchLanguage()}">
         <div class="paycard" role="status">
-          <div class="tot big"><span>Bill total</span><span>${payMoney(bill.total)}</span></div>
-          <div class="tot"><span>Customer pays now</span><span>${payMoney(bill.total - st.balance)}</span></div>
-          ${st.change > 0 ? `<div class="tot big ok"><span>Change to give</span><span>${payMoney(st.change)}</span></div>` : ''}
-          ${!st.fullyPaid ? `<div class="tot big due"><span>Balance due${can('offlineOptions') ? ' (goes to dues)' : ''}</span><span>${payMoney(st.balance)}</span></div>` : ''}
+          <div class="tot big"><span>${esc(matchText('billTotal'))}</span><span>${payMoney(bill.total)}</span></div>
+          <div class="tot"><span>${esc(matchText('customerPaysNow'))}</span><span>${payMoney(bill.total - st.balance)}</span></div>
+          ${st.change > 0 ? `<div class="tot big ok"><span>${esc(matchText('changeToGive'))}</span><span>${payMoney(st.change)}</span></div>` : ''}
+          ${!st.fullyPaid ? `<div class="tot big due"><span>${esc(can('offlineOptions') ? matchText('balanceDueDues') : matchText('balanceDue'))}</span><span>${payMoney(st.balance)}</span></div>` : ''}
         </div>
         ${rows
           .map(
-            (r, i) => `<div class="mt"><div class="seg" role="group" aria-label="Payment method">${METHODS.map(([m, l]) => `<button data-m="${i}:${m}" aria-pressed="${r.method === m}">${l}</button>`).join('')}</div>
-            <label for="am${i}">${rows.length === 1 ? 'Customer pays now' : r.method === 'CASH' ? 'Cash received' : 'Amount'}${currencyLabel(paymentCurrency)}</label>
+            (r, i) => `<div class="mt"><div class="seg" role="group" aria-label="${esc(matchText('paymentMethod'))}">${METHODS.map(([m, l]) => `<button data-m="${i}:${m}" aria-pressed="${r.method === m}">${l}</button>`).join('')}</div>
+            <label for="am${i}">${esc(rows.length === 1 ? matchText('customerPaysNow') : r.method === 'CASH' ? matchText('cashReceived') : matchText('amount'))}${currencyLabel(paymentCurrency)}</label>
             <input id="am${i}" data-am="${i}" type="number" inputmode="decimal" value="${esc(r.amount)}">
-            ${r.method === 'CASH' ? `<div class="chips mt" style="padding-bottom:0">${[bill.total, 100, 200, 500, 2000].filter((q, k, a) => a.indexOf(q) === k).map((q) => `<button class="chip" data-q="${i}:${q}">${q === bill.total ? 'Exact' : payMoney(q)}</button>`).join('') + (can('offlineOptions') ? `<button class="chip" data-q="${i}:0">Nothing now</button>` : '')}</div>` : ''}
+            ${r.method === 'CASH' ? `<div class="chips mt" style="padding-bottom:0">${cashQuickAmounts(bill.total, paymentCurrency).filter((q, k, a) => a.indexOf(q) === k).map((q) => `<button class="chip" data-q="${i}:${q}">${q === bill.total ? 'Exact' : payMoney(q)}</button>`).join('') + (can('offlineOptions') ? `<button class="chip" data-q="${i}:0">Nothing now</button>` : '')}</div>` : ''}
             ${r.method !== 'CASH' ? `<label for="rf${i}">Reference (optional)</label><input id="rf${i}" data-rf="${i}" value="${esc(r.reference || '')}" placeholder="Transaction id">` : ''}</div>`,
           )
           .join('')}
         ${qr}
         <button class="btn line block mt" id="split">+ Add another payment</button>
+        ${cartLines().reduce((n, l) => n + l.qty, 0) > 1 && !savedSale ? '<button class="btn line block mt" id="byitem">Split by item</button>' : ''}
         <details class="mt" ${S.customer.phone || S.customer.name || !st.fullyPaid ? 'open' : ''}><summary>Customer ${S.customer.name || S.customer.phone ? `&middot; ${esc(S.customer.name || S.customer.phone)}` : st.fullyPaid ? '<span class="mute">(optional)</span>' : '<span class="mute">(required for credit)</span>'}</summary>
           <label for="cn">${st.fullyPaid ? 'Name' : 'Customer name'}</label><input id="cn" autocomplete="off" maxlength="100" value="${esc(S.customer.name)}" list="custs">
           <label for="cph">${st.fullyPaid ? 'Phone' : 'Phone <span class="mute">(needed to track what they owe)</span>'}</label><input id="cph" type="tel" inputmode="tel" autocomplete="off" maxlength="20" value="${esc(S.customer.phone)}" list="custph">
@@ -1603,8 +1953,8 @@ async function openPay() {
       </div>
       <footer>${
         !st.fullyPaid && can('offlineOptions')
-          ? `<button class="btn block" id="later" ${phoneOk(S.customer.phone) ? '' : 'aria-disabled="true"'}>Save sale &middot; ${payMoney(st.balance)} on credit</button>`
-          : `<button class="btn block" id="done" ${st.fullyPaid ? '' : 'disabled'}>Complete sale</button>`
+          ? `<button class="btn block" id="later" ${phoneOk(S.customer.phone) ? '' : 'aria-disabled="true"'}>${esc(matchText('saveSaleOnCredit', { amount: payMoney(st.balance) }))}</button>`
+          : `<button class="btn block" id="done" ${st.fullyPaid ? '' : 'disabled'}>${esc(matchText('completeSale'))}</button>`
       }</footer>`;
     root.querySelector('[data-close]').onclick = openCart;
     root.querySelectorAll('[data-m]').forEach((b) => (b.onclick = () => ((rows[Number(b.dataset.m.split(':')[0])].method = b.dataset.m.split(':')[1]), draw())));
@@ -1616,6 +1966,8 @@ async function openPay() {
       rows.push({ method: METHODS[1][0], amount: String(left || '') });
       draw();
     };
+    const byItem = root.querySelector('#byitem');
+    if (byItem) byItem.onclick = () => splitByItem();
     const doneBtn = root.querySelector('#done');
     if (doneBtn) doneBtn.onclick = () => complete(currentPayment());
     const keepCust = () => {
@@ -1633,18 +1985,56 @@ async function openPay() {
     const later = root.querySelector('#later');
     if (later)
       later.onclick = async () => {
-        keepCust();
-        if (!phoneOk(S.customer.phone)) {
-          toast('Enter the customer\'s phone number to let them pay later.', 3500);
-          return root.querySelector('#cph').focus();
+        try {
+          keepCust();
+          if (!phoneOk(S.customer.phone)) {
+            toast('Enter the customer\'s phone number to let them pay later.', 3500);
+            return root.querySelector('#cph').focus();
+          }
+          if (!(await managerOK(tr('Let {who} pay {amount} later.', { who: S.customer.name || S.customer.phone, amount: payMoney(st.balance) })))) return;
+          complete(currentPayment(), { payLater: true });
+        } catch (e) {
+          toast(e.message || 'Could not save sale on credit.', 5000);
         }
-        if (!(await managerOK(`Let ${S.customer.name || S.customer.phone} pay ${payMoney(st.balance)} later.`))) return;
-        complete(currentPayment(), { payLater: true });
       };
   };
-  const phoneOk = (v) => String(v || '').replace(/\D/g, '').length >= 10;
   let knownCustomers = [];
-  sales.all().then((all) => {
+  // Split by item: each guest ticks what they had; their share becomes one payment row.
+  let guests = null; // { left: [{ name, price, qty }], paid }
+  function splitByItem(error) {
+    guests ||= { left: cartLines().map((l) => ({ name: l.item.name, price: l.item.price, qty: l.qty })), paid: 0 };
+    const share = () => itemShare(bill.total, guests.paid, guests.left);
+    panel.innerHTML = `<header><h2>Split by item</h2><button class="x" data-close aria-label="Close">&times;</button></header>
+      <div class="body">${error ? `<div class="note bad" role="alert">${esc(error)}</div>` : ''}<p class="mute">Choose what this guest had.</p>
+        ${guests.left.map((l, i) => `<div class="row"><div class="grow"><b>${esc(l.name)}</b><br><small>${payMoney(l.price)} &middot; ${tr('{count} left', { count: l.qty })}</small></div><div class="qty"><button data-less="${i}" aria-label="${esc(tr('One less {name}', { name: l.name }))}">&minus;</button><b data-picked="${i}">${l.picked || 0}</b><button data-more="${i}" aria-label="${esc(tr('One more {name}', { name: l.name }))}">+</button></div></div>`).join('')}
+        <div class="tot big mt" role="status"><span>This guest pays</span><span id="share">${payMoney(share())}</span></div></div>
+      <footer><button class="btn line" id="unsplit">Cancel split</button><button class="btn" id="addshare">Add as payment</button></footer>`;
+    const step = (i, by) => {
+      const l = guests.left[i];
+      l.picked = Math.min(Math.max((l.picked || 0) + by, 0), l.qty);
+      panel.querySelector(`[data-picked="${i}"]`).textContent = l.picked;
+      panel.querySelector('#share').textContent = payMoney(share());
+    };
+    panel.querySelectorAll('[data-more]').forEach((b) => (b.onclick = () => step(Number(b.dataset.more), 1)));
+    panel.querySelectorAll('[data-less]').forEach((b) => (b.onclick = () => step(Number(b.dataset.less), -1)));
+    panel.querySelector('[data-close]').onclick = () => draw();
+    panel.querySelector('#unsplit').onclick = () => {
+      guests = null;
+      rows.splice(0, rows.length, { method: 'CASH', amount: String(bill.total) });
+      draw();
+    };
+    panel.querySelector('#addshare').onclick = () => {
+      const amount = share();
+      if (!amount) return splitByItem('Choose at least one dish.');
+      if (guests.paid === 0) rows.length = 0;
+      rows.push({ method: 'CASH', amount: String(amount) });
+      guests.paid = Math.round((guests.paid + amount) * 100) / 100;
+      guests.left = guests.left.map((l) => ({ name: l.name, price: l.price, qty: l.qty - (l.picked || 0) })).filter((l) => l.qty > 0);
+      if (!guests.left.length) guests = null;
+      draw();
+    };
+  }
+  sales.newest(1000).then((all) => {
     const m = new Map();
     for (const x of all) if (x.customer && x.customer.phone && !m.has(x.customer.phone)) m.set(x.customer.phone, { name: x.customer.name || '', phone: x.customer.phone });
     knownCustomers = [...m.values()].slice(0, 200);
@@ -1692,6 +2082,7 @@ async function openPay() {
           staffName: draft.staffName,
           staffServerId: draft.staffServerId,
           discountPercent: draft.discountPercent,
+          discountFlat: draft.discountFlat,
           discountReason: draft.discountReason,
         };
         if (payLater) updated.payLater = true;
@@ -1717,14 +2108,20 @@ async function openPay() {
         ]);
         pendingStock = true; // the marker committed in the same transaction as the new stock levels
       }
+      // A kitchen that already has part of this order is told what changed since, without being asked.
+      const open = S.orderId ? await orders.get(S.orderId) : null;
+      const change = open && (open.kotNumbers || []).length ? kotDelta(open) : null;
+      const lateKot = change && !change.empty ? await makeKot(open, change) : null;
       // Mark the order PAID and remove the resume marker in ONE transaction.
       // A crash between the two used to leave a stale marker that made the
       // next identical cart reuse this already-paid sale.
       await completeCheckout(S.orderId || null, sale.id, new Date().toISOString());
       resetCart();
       toast(payLater ? `Saved. ${payMoney(dueOf(sale))} to collect later.` : 'Sale saved');
+      if (drawerOn() && sale.payments.some((p) => p.method === 'CASH')) printBytes(DRAWER_KICK, { quiet: true });
       finished = true;
       openDone(sale);
+      if (lateKot) printLater(lateKot);
       gatedSync({ refreshMenu: false });
     } catch (e) {
       if (savedSale) draw();
@@ -1741,6 +2138,7 @@ async function openPay() {
 }
 
 function openDone(sale) {
+  localStorage.setItem('orderrestro.billed', '1');
   openSheet(
     `<header><h2>Sale complete</h2><button class="x" data-close aria-label="Close">&times;</button></header>
      <div class="body center">
@@ -1863,6 +2261,8 @@ function bindSeg() {
   document.querySelectorAll('[data-seg]').forEach((b) => (b.onclick = () => ((S.tablesTab = b.dataset.seg), viewTables())));
 }
 
+const shapeField = (id) => `<label for="${id}">Table type</label><select id="${id}">${TABLE_SHAPES.map(([v, name]) => `<option value="${v}">${name}</option>`).join('')}</select>`;
+
 async function viewTables() {
   if (S.tablesTab === 'bookings') return viewBookings();
   const os = await orders.all();
@@ -1877,16 +2277,16 @@ async function viewTables() {
     ${S.note ? `<div class="note ${S.note.kind || ''}" role="status">${esc(S.note.text)}</div>` : ''}
     <button class="btn block" id="takeaway">+ New takeaway order</button>
     ${open.length ? `<h2 class="sec">Open orders</h2>${open
-      .map((o) => `<button class="row orow" data-resume="${esc(o.id)}"><div class="grow"><b>${o.type === 'DINE_IN' ? esc(o.tableLabel || 'Dine in (no table)') : 'Takeaway'}</b> <small>${esc(o.number)}</small><br><small>${o.items.reduce((n, l) => n + l.qty, 0)} items &middot; ${minutesSince(o.createdAt, now)} min${(o.kotNumbers || []).length ? ` &middot; KOT ${o.kotNumbers.join(', ')}` : ' &middot; no KOT yet'}${S.orderId === o.id ? ' &middot; <b>on screen</b>' : ''}</small></div><b>${money(orderBill(o).total)}</b></button>`)
+      .map((o) => `<button class="row orow" data-resume="${esc(o.id)}"><div class="grow"><b>${o.type === 'DINE_IN' ? esc(o.tableLabel || 'Dine in (no table)') : 'Takeaway'}</b> <small>${esc(o.number)}</small><br><small>${tr('{count} items', { count: o.items.reduce((n, l) => n + l.qty, 0) })} &middot; ${tr('{minutes} min', { minutes: minutesSince(o.createdAt, now) })}${(o.kotNumbers || []).length ? ` &middot; ${tr('KOT {numbers}', { numbers: o.kotNumbers.join(', ') })}` : ` &middot; ${tr('no KOT yet')}`}${S.orderId === o.id ? ` &middot; <b>${tr('on screen')}</b>` : ''}</small></div><b>${money(orderBill(o).total)}</b></button>`)
       .join('')}` : ''}
     <h2 class="sec">Tables</h2>
-    ${floors.length ? floors.map((f) => `<h3 class="floor">${esc(f.name)}${S.editTables && local ? ` <button class="mini" data-delsec="${esc(f.id)}" aria-label="Remove section ${esc(f.name)}">Remove</button>` : ''}</h3>
+    ${floors.length ? floors.map((f) => `<h3 class="floor">${esc(f.name)}${S.editTables && local ? ` <button class="mini" data-delsec="${esc(f.id)}" aria-label="${esc(tr('Remove section {name}', { name: f.name }))}">Remove</button>` : ''}</h3>
       <div class="tables">${f.tables.map((t) => {
         const o = taken.get(t.label);
         const hb = !o && held.get(t.label);
-        return `<button class="tbl ${o ? 'busy' : ''}" data-tbl="${esc(t.label)}" aria-label="${esc(t.label)}, ${o ? `occupied, ${money(orderBill(o).total)}, ${minutesSince(o.createdAt, now)} minutes` : hb ? `booked for ${esc(hb.customerName)} at ${esc(whenText(hb.reservedAt))}` : `free, seats ${t.capacity}`}">
-          <b>${esc(t.label)}</b><small>${o ? `${money(orderBill(o).total)} &middot; ${minutesSince(o.createdAt, now)}m` : hb ? `Booked ${new Date(hb.reservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : `Free &middot; ${t.capacity} seats`}</small>
-          ${S.editTables && local ? `<span class="mini" data-deltbl="${esc(t.id)}" role="button" aria-label="Remove table ${esc(t.label)}">&times;</span>` : ''}</button>`;
+        return `<button class="tbl ${o ? 'busy' : ''}" data-tbl="${esc(t.label)}" aria-label="${esc(t.label)}, ${o ? esc(tr('occupied, {total}, {minutes} minutes', { total: money(orderBill(o).total), minutes: minutesSince(o.createdAt, now) })) : hb ? esc(tr('booked for {name} at {time}', { name: hb.customerName, time: whenText(hb.reservedAt) })) : esc(tr('free, seats {capacity}', { capacity: t.capacity }))}">
+          ${tableIcon(t.shape)}<b>${esc(t.label)}</b><small>${o ? `${money(orderBill(o).total)} &middot; ${tr('{minutes} min', { minutes: minutesSince(o.createdAt, now) })}` : hb ? tr('Booked {time}', { time: new Date(hb.reservedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) }) : tr('Free · {capacity} seats', { capacity: t.capacity })}</small>
+          ${S.editTables && local ? `<span class="mini" data-deltbl="${esc(t.id)}" role="button" aria-label="${esc(tr('Remove table {label}', { label: t.label }))}">&times;</span>` : ''}</button>`;
       }).join('') || '<p class="mute">No tables in this section.</p>'}
         ${local ? `<button class="tbl add" data-addtbl="${esc(f.id)}"><b>+ Table</b></button><button class="tbl add" data-addmany="${esc(f.id)}"><b>+ Several</b></button>` : ''}</div>`).join('')
       : `<div class="note">${local ? 'No tables yet. Add a section (for example Ground floor), then its tables.' : 'No tables are set up on the server. Add them in the full app, then sync.'}</div>`}
@@ -1926,10 +2326,10 @@ async function viewTables() {
   document.querySelectorAll('[data-addtbl]').forEach(
     (b) =>
       (b.onclick = () =>
-        openSheet(`<header><h2>Add a table</h2><button class="x" data-close aria-label="Close">&times;</button></header><div class="body"><label for="tn">Table name or number</label><input id="tn" placeholder="T1"><label for="tc">Seats</label><input id="tc" type="number" inputmode="numeric" value="4"></div><footer><button class="btn" id="ok">Add</button></footer>`, (p) => {
+        openSheet(`<header><h2>Add a table</h2><button class="x" data-close aria-label="Close">&times;</button></header><div class="body"><label for="tn">Table name or number</label><input id="tn" placeholder="T1"><label for="tc">Seats</label><input id="tc" type="number" inputmode="numeric" value="4">${shapeField('tsh')}</div><footer><button class="btn" id="ok">Add</button></footer>`, (p) => {
           p.querySelector('#ok').onclick = async () => {
             try {
-              S.snap = await addTable(S.snap, b.dataset.addtbl, { label: p.querySelector('#tn').value, capacity: p.querySelector('#tc').value });
+              S.snap = await addTable(S.snap, b.dataset.addtbl, { label: p.querySelector('#tn').value, capacity: p.querySelector('#tc').value, shape: p.querySelector('#tsh').value });
               S.note = null;
               closeSheet();
               viewTables();
@@ -1948,6 +2348,7 @@ async function viewTables() {
           <label for="mf">Start at number</label><input id="mf" type="number" inputmode="numeric" value="1" min="0">
           <label for="mc">How many tables</label><input id="mc" type="number" inputmode="numeric" value="10" min="1" max="100">
           <label for="ms">Seats on each</label><input id="ms" type="number" inputmode="numeric" value="4" min="1" max="50">
+          ${shapeField('msh')}
           <p class="note" id="mpre" role="status"></p></div><footer><button class="btn" id="ok">Add tables</button></footer>`, (p) => {
           const pre = () => {
             try {
@@ -1964,7 +2365,7 @@ async function viewTables() {
           p.querySelector('#ok').onclick = async () => {
             if (!pre()) return;
             try {
-              S.snap = await addTables(S.snap, b.dataset.addmany, { prefix: p.querySelector('#mp').value, from: p.querySelector('#mf').value, count: p.querySelector('#mc').value, capacity: p.querySelector('#ms').value });
+              S.snap = await addTables(S.snap, b.dataset.addmany, { prefix: p.querySelector('#mp').value, from: p.querySelector('#mf').value, count: p.querySelector('#mc').value, capacity: p.querySelector('#ms').value, shape: p.querySelector('#msh').value });
               S.note = null;
               closeSheet();
               viewTables();
@@ -2000,8 +2401,11 @@ async function viewTables() {
 }
 
 // ------------------------------------------------------------------- sales ---
+const SALES_PAGE = 50;
 async function viewSales() {
-  const all = await sales.all();
+  // Only what today's figures and the warnings need: the last two days plus the flagged sales.
+  const [recent, marked, page] = await Promise.all([sales.since(new Date(Date.now() - 48 * 3600_000).toISOString()), sales.flagged(), sales.newest(SALES_PAGE)]);
+  const all = [...new Map([...recent, ...marked].map((x) => [x.id, x])).values()];
   const label = Object.fromEntries(['pending', 'synced', 'refused', 'dismissed'].map(status => [status, matchText(status)]));
   const attentionSales = all.filter((x) => x.status === 'refused');
   const nAttention = attentionSales.length;
@@ -2017,30 +2421,36 @@ async function viewSales() {
       ${books.refundTotal ? `<dt>Refunds</dt><dd>&minus;${money(books.refundTotal)}</dd><dt>Net sales</dt><dd><b>${money(books.net)}</b></dd>` : ''}${books.expenseTotal ? `<dt>Expenses</dt><dd>&minus;${money(books.expenseTotal)}</dd>` : ''}
       ${rep.voids ? `<dt>Cancelled orders</dt><dd>${rep.voids} (${money(rep.voidValue)})</dd>` : ''}</dl>
     ${rep.top.length ? `<p class="mute" style="margin:.5rem 0 0">Top: ${rep.top.map((t) => `${esc(t.name)} &times;${t.qty}`).join(', ')}</p>` : ''}
-    <p class="mute" style="margin:.5rem 0 0">Sales taken on this phone today in ${esc(restaurantZone())}.${rep.notSynced ? ` ${rep.notSynced} not on the server yet.` : ''}</p></div>`;
+    <p class="mute" style="margin:.5rem 0 0">Sales taken on this phone today in ${esc(restaurantZone())}.${rep.notSynced && !S.snap.local ? ` ${rep.notSynced} not on the server yet.` : ''}</p></div>`;
+  const saleRow = (s) => `<button class="row" style="width:100%;background:none;border:0;border-bottom:1px solid var(--line);text-align:left" data-sale="${esc(s.id)}">
+            <div class="grow"><b>${esc(s.localNumber)}</b>${s.serverOrderNumber ? ` <small>#${esc(s.serverOrderNumber)}</small>` : ''}${refundedTotal(s, rfs) ? ' <small style="color:var(--bad)">Refunded</small>' : ''}${dueOf(s) > 0 ? ` <small style="color:var(--warn)">Owes ${billMoney(s, dueOf(s))}</small>` : ''}<br><small>${esc(transactionTime(s.soldAt))} &middot; ${s.items.reduce((n, i) => n + i.quantity, 0)} items${s.customer ? ` &middot; ${esc(s.customer.name || s.customer.phone)}` : ''}${s.staffName ? ` &middot; ${esc(s.staffName)}` : ''}</small></div>
+            <div style="text-align:right"><b>${billMoney(s, s.bill.total)}</b><br>${S.snap.local && s.status === 'pending' ? '' : `<span class="status ${s.status}">${label[s.status]}</span>`}</div></button>`;
   const owed = dueSales(all);
   const owedTotal = owed.reduce((n, x) => n + dueOf(x), 0);
   $('view').innerHTML = `
     ${reportCard}
     ${owed.length ? `<button class="card mt owed" id="owed" style="width:100%;text-align:left"><b>Money owed</b> <span class="badge">${owed.length}</span><div class="tot big"><span>${owed.length} bill${owed.length === 1 ? '' : 's'} to collect</span><span>${money(owedTotal)}</span></div></button>` : ''}
     <button class="btn line block mt" id="books">Books &amp; backup: expenses, close the day, reports</button>
-    ${S.pending ? `<div class="note warn" role="status">${S.pending} sale${S.pending > 1 ? 's' : ''} saved on this phone, not on the server yet.</div>` : ''}
+    ${S.pending && !S.snap.local ? `<div class="note warn" role="status">${S.pending} sale${S.pending > 1 ? 's' : ''} saved on this phone, not on the server yet.</div>` : ''}
     ${nAttention ? `<div class="note bad" role="status" lang="${matchLanguage()}">${esc(matchText(nAttention === 1 ? 'refusedOne' : 'refusedOther', { count: nAttention }))}${attentionDishes.length ? ` ${esc(matchText('attention', { names: attentionDishes.slice(0, 6).join(', ') + (attentionDishes.length > 6 ? '…' : '') }))}` : ''}</div>` : ''}
     ${nReview ? `<div class="note warn" role="status">${nReview} sale${nReview > 1 ? 's were' : ' was'} recorded at a price that differs from the server's menu. Open to see which.</div>` : ''}
-    <div class="mt">${
-      all
-        .map(
-          (s) => `<button class="row" style="width:100%;background:none;border:0;border-bottom:1px solid var(--line);text-align:left" data-sale="${esc(s.id)}">
-            <div class="grow"><b>${esc(s.localNumber)}</b>${s.serverOrderNumber ? ` <small>#${esc(s.serverOrderNumber)}</small>` : ''}${refundedTotal(s, rfs) ? ' <small style="color:var(--bad)">Refunded</small>' : ''}${dueOf(s) > 0 ? ` <small style="color:var(--warn)">Owes ${billMoney(s, dueOf(s))}</small>` : ''}<br><small>${esc(transactionTime(s.soldAt))} &middot; ${s.items.reduce((n, i) => n + i.quantity, 0)} items${s.customer ? ` &middot; ${esc(s.customer.name || s.customer.phone)}` : ''}${s.staffName ? ` &middot; ${esc(s.staffName)}` : ''}</small></div>
-            <div style="text-align:right"><b>${billMoney(s, s.bill.total)}</b><br><span class="status ${s.status}">${label[s.status]}</span></div></button>`,
-        )
-        .join('') || '<p class="mute center mt">No sales on this phone yet.</p>'
-    }</div>`;
+    <button class="btn line block mt" id="tickets">Kitchen tickets today</button>
+    <div class="mt" id="salelist">${page.map(saleRow).join('') || '<p class="mute center mt">No sales on this phone yet.</p>'}</div>
+    ${page.length === SALES_PAGE ? '<button class="btn ghost block mt" id="older">Show older sales</button>' : ''}`;
   $('books').onclick = booksMenu;
   if ($('owed')) $('owed').onclick = duesSheet;
-  document.querySelectorAll('[data-sale]').forEach(
-    (b) =>
-      (b.onclick = async () => {
+  $('tickets').onclick = () => ticketsSheet();
+  let last = page[page.length - 1];
+  if ($('older')) $('older').onclick = async () => {
+    const more = await sales.newest(SALES_PAGE, last.soldAt);
+    last = more[more.length - 1] || last;
+    $('salelist').insertAdjacentHTML('beforeend', more.map(saleRow).join(''));
+    if (more.length < SALES_PAGE) $('older').remove();
+  };
+  // One handler for the list, however many pages are showing.
+  $('salelist').onclick = async (event) => {
+        const b = event.target.closest('[data-sale]');
+        if (!b) return;
         const s = await sales.get(b.dataset.sale);
         openSheet(
           `<header><h2>${esc(s.localNumber)}</h2><button class="x" data-close aria-label="Close">&times;</button></header>
@@ -2095,7 +2505,36 @@ async function viewSales() {
               };
           },
         );
-      }),
+  };
+}
+
+/** Today's kitchen tickets, with how each one printed, so a lost ticket can be found after the bill is settled. */
+async function ticketsSheet() {
+  const day = stamp();
+  const list = (await kots.all()).filter((k) => dayOf(k.at, restaurantZone()) === day).sort((a, b) => (a.at < b.at ? 1 : -1));
+  const state = { printed: 'Printed', pdf: 'Opened as PDF', failed: 'Did not print', none: 'Not printed' };
+  openSheet(
+    `${head('Kitchen tickets today')}
+     <div class="body">${
+       list
+         .map((k) => `<div class="row"><div class="grow"><b>KOT ${esc(k.number)}</b> &middot; ${esc(k.type === 'DINE_IN' ? k.tableLabel || 'Dine in' : 'Takeaway')}${k.status === 'CANCELLED' ? ' &middot; cancelled' : ''}<br><small>${esc(transactionTime(k.at))} &middot; ${esc([...k.add.map((l) => `${l.qty} × ${l.name}`), ...k.cancel.map((l) => `cancel ${l.qty} × ${l.name}`)].join(', '))}</small><br><small class="${k.print === 'failed' ? 'bad' : 'mute'}">${state[k.print] || state.none}</small></div>
+           <div><button class="btn ghost" data-kbt="${esc(k.id)}">Print</button><button class="btn line mt" data-kpdf="${esc(k.id)}">PDF</button></div></div>`)
+         .join('') || '<p class="mute">No kitchen tickets yet today.</p>'
+     }</div>`,
+    (p) => {
+      const again = async (id, mode) => {
+        const k = await kots.get(id);
+        if (!k) return;
+        if (mode === 'bt' && !savedPrinter()) await choosePrinter();
+        const reprint = k.print === 'printed' || k.print === 'pdf';
+        k.print = mode === 'pdf' ? await printKotPdf(k, { reprint }) : await printKot(k, { reprint });
+        await kots.put(k);
+        toast(k.print === 'failed' || k.print === 'none' ? 'It did not print. Check the printer.' : `KOT ${k.number} sent to print`);
+        ticketsSheet();
+      };
+      p.querySelectorAll('[data-kbt]').forEach((b) => (b.onclick = () => again(b.dataset.kbt, 'bt')));
+      p.querySelectorAll('[data-kpdf]').forEach((b) => (b.onclick = () => again(b.dataset.kpdf, 'pdf')));
+    },
   );
 }
 
@@ -2115,7 +2554,7 @@ function orderAgain(sale) {
 
 // -------------------------------------------------------------- money owed ---
 async function duesSheet() {
-  const allSales = await sales.all();
+  const allSales = await sales.flagged();
   const owed = dueSales(allSales);
   const aging = agingBuckets(allSales, undefined, restaurantZone());
   // One customer, one line: the same phone number may owe on several bills.
@@ -2148,7 +2587,7 @@ async function collectSheet(saleId, message, draft = {}) {
   const locked = !!draft.eventId; // a queued event already carries this payload
   const method = draft.method || 'CASH';
   openSheet(
-    `${head(`Collect on ${sale.localNumber}`)}
+    `${head(tr('Collect on {number}', { number: sale.localNumber }))}
      <div class="body">
        ${message ? `<div class="note bad" role="alert">${esc(message)}</div>` : ''}
        ${locked ? '<p class="note" role="status">Retrying the same payment that was already queued. Its amount and method cannot be changed.</p>' : ''}
@@ -2188,7 +2627,7 @@ async function collectSheet(saleId, message, draft = {}) {
           fresh.collections = [...(fresh.collections || []), c];
           await sales.put(fresh);
           booksDirty = true;
-          toast(`${billMoney(sale, c.amount)} received${c.change ? `, give change ${billMoney(sale, c.change)}` : ''}.${dueOf(fresh) > 0 ? ` Still owed ${billMoney(sale, dueOf(fresh))}.` : ' Bill fully paid.'}`, 4500);
+          toast(`${tr('{amount} received', { amount: billMoney(sale, c.amount) })}${c.change ? `, ${tr('give change {change}', { change: billMoney(sale, c.change) })}` : ''}. ${dueOf(fresh) > 0 ? tr('Still owed {amount}.', { amount: billMoney(sale, dueOf(fresh)) }) : tr('Bill fully paid.')}`, 4500);
           closeSheet();
           render();
           if (!S.snap.local) gatedSync({ refreshMenu: false });
@@ -2208,7 +2647,7 @@ async function collectSheet(saleId, message, draft = {}) {
 // account it all stays on the phone; on a server-linked phone refunds,
 // expenses, money collected later and the day's cash count are also sent to
 // the server (lib/journal.js, each safe to resend).
-const fmtDay = (key) => new Date(`${key}T12:00:00Z`).toLocaleDateString(undefined, { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short' });
+const fmtDay = (key) => new Date(`${key}T12:00:00Z`).toLocaleDateString(document.documentElement.lang || undefined, { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short' });
 const stamp = () => today(undefined, restaurantZone());
 const slug = () => String(S.snap.branch.name || 'orderrestro').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30) || 'orderrestro';
 const head = (title, back) => `<header><h2>${esc(title)}</h2><button class="x" data-close aria-label="Close">&times;</button></header>`;
@@ -2268,9 +2707,59 @@ async function shareCsv() {
   await shareFile(`${slug()}-sales-${stamp()}.csv`, 'text/csv', salesCsv(b.sales, b.refunds, restaurantZone()));
 }
 
+/** The backup file's content: locked with the owner's password when this phone has its key. */
+async function backupText(data) {
+  const key = await kv.get('backupKey');
+  return key ? lockBackup(backupJson(data), key) : backupJson(data);
+}
+
+/** Read a chosen file, unlocking it first when needed. */
+async function readBackupFile(file, password) {
+  const text = await file.text();
+  return parseBackup(isLocked(text) ? await unlockBackup(text, password) : text);
+}
+
+/** On a fresh phone: bring everything back without typing the shop's name again. */
+function renderRestoreSetup() {
+  $('app').innerHTML = `
+  <form class="login" id="rsf" novalidate>
+    <img src="../assets/logo.png" alt="">
+    <h1 class="center">Restore from a backup</h1>
+    <p class="mute center">Choose the backup file from your old phone (it was saved in Download/OrderRestro).</p>
+    <div class="note bad" id="rsmsg" role="alert" hidden></div>
+    <label for="rsfile">Backup file</label><input id="rsfile" type="file" accept=".json,application/json">
+    <label for="rspw">Password</label><input id="rspw" type="password" autocomplete="current-password">
+    <small class="mute">The password of the phone that made the backup. It opens this phone from now on.</small>
+    <button class="btn block mt" type="submit">Restore</button>
+    <p class="center mt"><a href="#" id="rsback" class="mute">Back</a></p>
+  </form>`;
+  $('rsback').onclick = (e) => (e.preventDefault(), renderSetup());
+  $('rsf').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const file = $('rsfile').files[0];
+    const password = $('rspw').value;
+    // Said in place: redrawing would drop the file they already chose.
+    const say = (text) => {
+      $('rsmsg').textContent = text;
+      $('rsmsg').hidden = false;
+    };
+    if (!file) return say('Choose the backup file first.');
+    try {
+      S.snap = await restoreLocalAccount(await readBackupFile(file, password), password);
+      S.unlocked = true;
+      S.view = 'sell';
+      S.restored = false;
+      render();
+      toast('Backup restored');
+    } catch (e) {
+      say(e.message || 'Could not restore that file.');
+    }
+  };
+}
+
 async function shareBackup() {
   const data = await readEverything();
-  await shareFile(`${slug()}-backup-${stamp()}.json`, 'application/json', backupJson(data));
+  await shareFile(`${slug()}-backup-${stamp()}.json`, 'application/json', await backupText(data));
   await kv.set('lastBackupAt', Date.now());
 }
 
@@ -2281,6 +2770,7 @@ function restoreSheet(message) {
        ${message ? `<div class="note bad" role="alert">${esc(message)}</div>` : ''}
        <div class="note warn">Restoring <b>replaces</b> the menu, sales, open orders, expenses and refunds on this phone with the ones in the file. Your password stays as it is.</div>
        <label for="rf">Backup file</label><input id="rf" type="file" accept=".json,application/json">
+       <label for="rfpw">Backup password <span class="mute">(for a locked backup)</span></label><input id="rfpw" type="password" autocomplete="current-password">
      </div>
      <footer><button class="btn block" id="go">Restore</button></footer>`,
     (p) => {
@@ -2288,16 +2778,14 @@ function restoreSheet(message) {
         const f = $('rf').files[0];
         if (!f) return restoreSheet('Choose the backup file first.');
         try {
-          const b = parseBackup(await f.text());
+          const b = await readBackupFile(f, $('rfpw').value);
           if (!confirm(`Replace everything on this phone with the backup from ${new Date(b.savedAt).toLocaleString()}? It has ${b.sales.length} sale${b.sales.length === 1 ? '' : 's'}.`)) return;
           if (!(await managerOK('Restore a backup (replaces everything on this phone).'))) return;
-          // Refuse to restore a backup from a different restaurant/branch onto this phone.
-          if (b.snapshot && S.snap &&
-              (b.snapshot.branch?.name || b.snapshot.branch?.id) &&
-              (S.snap.branch?.name || S.snap.branch?.id) &&
-              (b.snapshot.branch.name !== S.snap.branch.name || b.snapshot.branch.id !== S.snap.branch.id)) {
-            return restoreSheet(`This backup is from a different restaurant/branch ("${esc(b.snapshot.branch.name || '')}") than this phone ("${esc(S.snap.branch.name || '')}"). Restoring it would scramble your menu and sales.`);
-          }
+          // Another shop's file replaces this one: say so plainly, and only refuse when nothing was agreed.
+          const theirs = b.snapshot.branch?.name || '';
+          const mine = S.snap?.branch?.name || '';
+          if (theirs && mine && theirs !== mine && (await sales.count()) &&
+              !confirm(`This backup is from "${theirs}", but this phone has sales for "${mine}". Replace them?`)) return;
           b.snapshot.local = true; // a backup restores a phone account, never a server menu
           await replaceEverything(b);
           booksDirty = true;
@@ -2354,6 +2842,12 @@ async function expensesSheet(message, draft = {}) {
         const submitted = { ...grab(), eventId: draft.eventId };
         try {
           const e = buildExpense({ id: newId(), ...submitted });
+          if (!submitted.eventId && !(await managerOK(`Record an expense of ${money(e.amount)}.`))) {
+            releaseMoneyGuard(guardKey);
+            const b = p.querySelector('#add');
+            if (b) b.disabled = false;
+            return;
+          }
           if (S.who) e.by = S.who.name;
           if (!S.snap.local && !submitted.eventId) {
             const ev = await queueEvent('expense', { spentOn: dayOf(e.at, restaurantZone()), note: e.note, category: e.category || undefined, amount: e.amount, paidFromCash: e.method === 'CASH' }, { userId: S.snap.user.id, deviceId: await kv.get('deviceId') });
@@ -2424,7 +2918,7 @@ async function closeDaySheet(message, draft = {}) {
        <label for="cc">Cash you counted${currencyLabel()}</label><input id="cc" type="number" inputmode="decimal" min="0" step="0.01" value="${esc(draft.counted ?? (done ? done.countedCash : ''))}">
        ${done ? `<div class="note warn">This day was closed at ${esc(new Date(done.closedAt).toLocaleTimeString(undefined, { timeZone }))}. Closing again replaces that count.</div>` : ''}
        <button class="btn block mt" id="close">${done ? 'Close again' : 'Close the day'}</button>
-       ${past.length ? `<h3 style="margin:1.2rem 0 .3rem">Recent days</h3>${past.map((d) => `<div class="row"><div class="grow"><b>${esc(fmtDay(d.day))}</b><br><small>Net ${money(d.net)} &middot; counted ${money(d.countedCash)}</small></div><b style="color:${d.difference < 0 ? 'var(--bad)' : d.difference > 0 ? 'var(--warn)' : 'var(--ok)'}">${d.difference === 0 ? 'Matches' : `${d.difference > 0 ? '+' : '&minus;'}${money(Math.abs(d.difference))}`}</b></div>`).join('')}` : ''}
+       ${past.length ? `<h3 style="margin:1.2rem 0 .3rem">Recent days</h3>${past.map((d) => `<div class="row"><div class="grow"><b>${esc(fmtDay(d.day))}</b><br><small>Net ${money(d.net)} &middot; counted ${money(d.countedCash)}</small>${(d.history || []).map((h) => `<br><small>Counted before: ${money(h.countedCash)}${h.by ? ` by ${esc(h.by)}` : ''}</small>`).join('')}</div><b style="color:${d.difference < 0 ? 'var(--bad)' : d.difference > 0 ? 'var(--warn)' : 'var(--ok)'}">${d.difference === 0 ? 'Matches' : `${d.difference > 0 ? '+' : '&minus;'}${money(Math.abs(d.difference))}`}</b></div>`).join('')}` : ''}
      </div>`,
     (p) => {
       p.querySelector('#fl').onchange = async () => {
@@ -2442,6 +2936,8 @@ async function closeDaySheet(message, draft = {}) {
             // This phone's own drawer, kept on the server per phone and day (a later count replaces it).
             await queueEvent('tillclose', { deviceId: await kv.get('deviceId'), deviceName: (await kv.get('deviceName')) || 'Phone', businessDate: day, openingFloat: Number($('fl').value) || 0, cashSales: bk.cashIn, cashRefunds: bk.refundCash, cashExpenses: bk.expenseCash, expectedCash: bk.expectedCash, countedCash: rec.countedCash, netSales: bk.net, closedByName: rec.by, closedAt: rec.closedAt }, { userId: S.snap.user.id, deviceId: await kv.get('deviceId') });
           }
+          const before = await shifts.get(day);
+          if (before) rec.history = [...(before.history || []), { countedCash: before.countedCash, difference: before.difference, closedAt: before.closedAt, by: before.by }];
           await shifts.put(rec);
           booksDirty = true;
           const word = rec.difference === 0 ? 'The cash matches.' : rec.difference < 0 ? `Cash is short by ${money(-rec.difference)}.` : `Cash is over by ${money(rec.difference)}.`;
@@ -2646,12 +3142,24 @@ async function settingsCard() {
         ${regionFields({ ...S.snap.restaurant, country: S.snap.branch.country })}
         <button class="btn ghost block mt" type="submit">${setupText('Save regional settings')}</button>
       </form>` : ''}
-      <button class="btn line block" id="st-staff">Staff &amp; PINs${S.staff.length ? ` (${S.staff.filter((p) => p.active !== false).length})` : ''}</button>
+      ${S.snap.local ? `<form id="st-profile" class="mt" aria-label="Bill details">
+        <h3 style="margin:1rem 0 .2rem;font-size:.95rem">On your bills</h3>
+        <label for="bp-address">Address</label><input id="bp-address" maxlength="200" value="${esc(S.snap.branch.address || '')}">
+        <label for="bp-phone">Phone</label><input id="bp-phone" type="tel" maxlength="30" value="${esc(S.snap.branch.phone || '')}">
+        <label for="bp-gst">Tax number (GSTIN, VAT...)</label><input id="bp-gst" maxlength="30" autocapitalize="characters" value="${esc(S.snap.branch.gstNumber || '')}">
+        <label for="bp-label">Tax name</label><input id="bp-label" maxlength="12" value="${esc(S.snap.branch.taxLabel || 'Tax')}">
+        <label for="bp-mode">Menu prices</label><select id="bp-mode"><option value="INCLUSIVE" ${S.snap.branch.taxMode === 'EXCLUSIVE' ? '' : 'selected'}>Include tax</option><option value="EXCLUSIVE" ${S.snap.branch.taxMode === 'EXCLUSIVE' ? 'selected' : ''}>Tax is added on top</option></select>
+        <label for="bp-paper">Printer paper</label><select id="bp-paper"><option value="58" ${S.snap.branch.printerPaperWidthMm >= 80 ? '' : 'selected'}>58 mm</option><option value="80" ${S.snap.branch.printerPaperWidthMm >= 80 ? 'selected' : ''}>80 mm</option></select>
+        <button class="btn ghost block mt" type="submit">Save bill details</button>
+      </form>` : ''}
+      <label class="chk mt"><input type="checkbox" id="st-photos" ${localStorage.getItem('orderrestro.photos') === '0' ? '' : 'checked'}> Show dish photos</label>
+      <button class="btn line block mt" id="st-staff">Staff &amp; PINs${S.staff.length ? ` (${S.staff.filter((p) => p.active !== false).length})` : ''}</button>
       <label for="st-sc" class="mt">Service charge offered (%)</label>
       <input id="st-sc" type="number" inputmode="decimal" min="0" max="25" step="0.5" value="${S.scPct || ''}" placeholder="0 = off">
       <small class="mute">Never added by itself: the cashier ticks it only when the guest agrees (it cannot be compulsory). It reaches the server as a tip.</small>
       <h3 style="margin:1rem 0 .2rem;font-size:.95rem">Automatic backup</h3>
       <p class="mute" style="margin:0">${auto ? (info ? `Last saved ${esc(new Date(info.at).toLocaleString())} to <b>${esc(info.location)}</b>${info.survivesUninstall ? '' : ' (removed if the app is uninstalled: copy it off the phone)'}.` : 'Saves everything once a day to Download/OrderRestro on this phone (the last 7 days are kept).') : 'Works in the OrderRestro app.'}</p>
+      <p class="mute" style="margin:0">${(await kv.get('backupKey')) ? 'Backups are locked with your password. Without it they cannot be opened, so keep it safe.' : 'Backups are not locked yet: lock the app and open it with your password once, or sign in again.'}</p>
       ${auto ? '<button class="btn ghost block mt" id="st-bk">Back up now</button>' : ''}
     </div>`;
 }
@@ -2669,6 +3177,15 @@ function bindSettings(redraw) {
       } catch (e) { toast(setupText(e.message), 4500, setupLanguage); }
     };
   }
+  if ($('st-profile')) $('st-profile').onsubmit = async (event) => {
+    event.preventDefault();
+    const values = { address: $('bp-address').value, phone: $('bp-phone').value, gstNumber: $('bp-gst').value, taxLabel: $('bp-label').value, taxMode: $('bp-mode').value, paperWidthMm: $('bp-paper').value };
+    if (!(await managerOK('Change what is printed on bills and how tax is worked out.'))) return;
+    S.snap = await saveLocalProfile(S.snap, values);
+    toast('Bill details saved');
+    redraw();
+  };
+  if ($('st-photos')) $('st-photos').onchange = (e) => localStorage.setItem('orderrestro.photos', e.target.checked ? '1' : '0');
   if ($('st-staff')) $('st-staff').onclick = () => staffSheet();
   const sc = $('st-sc');
   if (sc)
@@ -2705,7 +3222,7 @@ async function autoBackup(force = false) {
   try {
     const data = await readEverything();
     if (!force && !data.sales.length && !data.orders.length) return false; // nothing worth saving yet
-    const r = await np.saveBackup({ name: `orderrestro-auto-${slug()}-${day}.json`, prefix: 'orderrestro-auto-', text: backupJson(data), keep: 7 });
+    const r = await np.saveBackup({ name: `orderrestro-auto-${slug()}-${day}.json`, prefix: 'orderrestro-auto-', text: await backupText(data), keep: 7 });
     await kv.set('autoBackupDay', day);
     await kv.set('autoBackupInfo', { at: Date.now(), location: r.location, survivesUninstall: !!r.survivesUninstall });
     await kv.set('lastBackupAt', Date.now());
@@ -2748,7 +3265,7 @@ async function viewSyncLocal() {
       <dl class="kv">
         <dt>Account</dt><dd>${esc(S.snap.user.name)} &middot; ${esc(S.snap.restaurant.name)}</dd>
         <dt>Where it is kept</dt><dd>On this phone only</dd>
-        <dt>Sales taken</dt><dd>${(await sales.all()).length}</dd>
+        <dt>Sales taken</dt><dd>${await sales.count()}</dd>
         <dt>Dishes</dt><dd>${S.snap.items.length}</dd>
       </dl>
       <button class="btn block mt" id="conn">Connect to a server</button>
@@ -2756,7 +3273,7 @@ async function viewSyncLocal() {
     </div>
     <div class="card mt">
       <h2 style="font-size:1.05rem">Bluetooth printer</h2>
-      <p class="mute">${printer ? `Printing on <b>${esc(printer.name)}</b>` : 'No printer chosen yet.'}</p>
+      <p class="mute">${printer ? `${tr('Printing on')} <b>${esc(printer.name)}</b>` : 'No printer chosen yet.'}</p>
       <button class="btn ghost block" id="pick">${printer ? 'Change printer' : 'Choose printer'}</button>
     </div>
     ${await settingsCard()}
@@ -2874,8 +3391,8 @@ async function viewSync() {
       <dl class="kv">
         <dt>Connection</dt><dd>${S.online ? 'Online' : 'Offline'}</dd>
         <dt>Waiting to send</dt><dd>${esc(waitingText())}</dd>
-        <dt>Last sync</dt><dd>${last ? esc(new Date(last).toLocaleString()) : 'Never'}</dd>
-        <dt>Menu saved</dt><dd>${snapAt ? esc(new Date(snapAt).toLocaleString()) : 'Never'} (${S.snap.items.length} dishes)${snapAt && Date.now() - snapAt > 86400000 ? '<br><b>Older than a day. Connect and tap Sync now so prices are current.</b>' : ''}</dd>
+        <dt>Last sync</dt><dd>${last ? esc(new Date(last).toLocaleString(document.documentElement.lang || undefined)) : 'Never'}</dd>
+        <dt>Menu saved</dt><dd>${snapAt ? esc(new Date(snapAt).toLocaleString(document.documentElement.lang || undefined)) : 'Never'} (${tr('{count} dishes', { count: S.snap.items.length })})${snapAt && Date.now() - snapAt > 86400000 ? '<br><b>Older than a day. Connect and tap Sync now so prices are current.</b>' : ''}</dd>
         <dt>Signed in as</dt><dd>${esc(S.snap.user.name)}</dd>
         <dt>This phone</dt><dd>${esc(device)}</dd>
       </dl>
@@ -2888,7 +3405,7 @@ async function viewSync() {
     <div class="card mt" id="nearby"></div>
     <div class="card mt">
       <h2 style="font-size:1.05rem">Bluetooth printer</h2>
-      <p class="mute">${printer ? `Printing on <b>${esc(printer.name)}</b>` : 'No printer chosen yet.'}</p>
+      <p class="mute">${printer ? `${tr('Printing on')} <b>${esc(printer.name)}</b>` : 'No printer chosen yet.'}</p>
       <button class="btn ghost block" id="pick">${printer ? 'Change printer' : 'Choose printer'}</button>
     </div>
     <div class="card mt">
@@ -3613,10 +4130,38 @@ async function viewShift() {
 }
 
 // ------------------------------------------------------------------- start ---
+/**
+ * A phone that normally runs the full app can carry on selling when the server
+ * drops: the app kept a copy of the menu while it was reachable. Never touches a
+ * phone-only account, and the sales are sent once the server answers.
+ */
+async function adoptOfflineMenu() {
+  try {
+    if (await hasLocalAccount()) return;
+    const r = await plugins().ServerLink?.offlineMenu?.();
+    if (!r?.json) return;
+    const kept = JSON.parse(r.json);
+    if (!kept.snapshot?.items || (await kv.get('snapshotAt')) >= kept.at) return;
+    await kv.setMany([['snapshot', kept.snapshot], ['snapshotAt', kept.at], ['serverBase', kept.server], ['branchId', kept.branchId]]);
+    localStorage.setItem('orderrestro.borrowed', '1');
+  } catch {
+    /* no copy: the normal sign-in screen appears */
+  }
+}
+
+/** Once the server answers again, offer the way back to the full app. */
+function backToFullApp() {
+  if (localStorage.getItem('orderrestro.borrowed') !== '1' || !S.snap || S.snap.local || !S.online || S.pending) return '';
+  return '<div class="note" role="status">The server is back and your sales are sent. <button class="btn block mt" id="fullapp" type="button">Return to the full app</button></div>';
+}
+
 async function start() {
   let did = await kv.get('deviceId');
   if (!did) { did = `phone-${newId()}`; await kv.set('deviceId', did); }
   setDeviceId(did);
+  await adoptOfflineMenu();
+  // Phones that sold before the checklist had a first-bill step have already done it.
+  if (!localStorage.getItem('orderrestro.billed') && (await sales.count())) localStorage.setItem('orderrestro.billed', '1');
   await loadStaff();
   S.snap = await kv.get('snapshot');
   S.setupDismissed = !!(await kv.get('setupDismissed'));
@@ -3647,6 +4192,7 @@ setInterval(() => document.visibilityState === 'visible' && S.view === 'sell' &&
 setInterval(() => S.snap && document.visibilityState === 'visible' && $('sheet').hidden && gatedSync({ refreshMenu: false }), 60000);
 
 
+startTranslating();
 start().catch((e) => {
   $('app').innerHTML = `<div class="login"><div class="note bad">Could not start: ${esc(e.message)}</div></div>`;
 });

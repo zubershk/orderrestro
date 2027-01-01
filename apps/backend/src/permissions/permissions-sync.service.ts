@@ -35,6 +35,10 @@ const GRANT_WHEN_CREATED: Record<string, string[]> = {
   'table.session': ['RESTAURANT_MANAGER', 'CASHIER', 'WAITER'],
   'ratings.view': ['RESTAURANT_MANAGER'],
   'expenses.submit': ['CASHIER'],
+  // Pay used to ride on staff.manage; managers keep seeing it, other custom roles must be granted it.
+  'payroll.manage': ['RESTAURANT_MANAGER'],
+  // Owners and administrators always get it; an accountant is the usual person to sign off a month or year.
+  'accounting.close': ['ACCOUNTANT'],
 };
 
 // System roles added after the first release. Restaurants that signed up earlier never got them, so they are

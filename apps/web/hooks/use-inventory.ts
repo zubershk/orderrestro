@@ -37,6 +37,7 @@ export interface Ingredient {
   unit: IngredientUnit;
   reorderLevel: string;
   currentStock: string;
+  bottleSize?: string | null;
   costPerUnit: string;
   isActive: boolean;
 }
@@ -81,6 +82,7 @@ export interface PurchaseOrderDetail extends PurchaseOrder {
     id: string;
     grnNumber: string;
     receivedAt: string;
+  goodsReceiptItemId?: string | null;
     receivedBy: { id: string; name: string };
     items: unknown[];
   }[];
@@ -94,6 +96,7 @@ export interface StockBatch {
   unitCost: string;
   expiryDate: string | null;
   receivedAt: string;
+  goodsReceiptItemId?: string | null;
 }
 
 export interface StockMovement {
@@ -621,6 +624,7 @@ export interface PriceVariance {
   lines: {
     grnNumber: string;
     receivedAt: string;
+  goodsReceiptItemId?: string | null;
     supplier: string;
     ingredient: string;
     unit: string;

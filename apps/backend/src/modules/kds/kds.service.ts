@@ -1,5 +1,12 @@
 import { Injectable } from '@nestjs/common';
+import { kitchenClockStart } from '@nodedr-restaurant/types';
 import { PrismaService } from '../../prisma/prisma.service';
+import {
+  addDaysToDate,
+  localDate,
+  storedTimeZone,
+  zonedDayStart,
+} from '../../common/time';
 import { KotPrintService } from '../orders/kot-print.service';
 import { OrdersService } from '../orders/orders.service';
 
@@ -162,10 +169,15 @@ export class KdsService {
   }
 
   async getPerformanceReport(branchId: string, date?: string) {
-    const start = date ? new Date(date) : new Date();
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(start);
-    end.setDate(end.getDate() + 1);
+    // The kitchen's day is the restaurant's calendar day, not the server's.
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: branchId },
+      select: { restaurant: { select: { timezone: true } } },
+    });
+    const tz = storedTimeZone(branch?.restaurant.timezone ?? 'UTC');
+    const day = date ?? localDate(new Date(), tz);
+    const start = zonedDayStart(day, tz);
+    const end = zonedDayStart(addDaysToDate(day, 1), tz);
 
     const kots = await this.prisma.kot.findMany({
       where: {
@@ -176,6 +188,8 @@ export class KdsService {
       select: {
         stationId: true,
         createdAt: true,
+        heldAt: true,
+        acceptedAt: true,
         readyAt: true,
         station: { select: { name: true } },
       },
@@ -189,7 +203,7 @@ export class KdsService {
       const key = kot.stationId ?? 'unassigned';
       const name = kot.station?.name ?? 'Unassigned';
       const minutes =
-        (kot.readyAt!.getTime() - kot.createdAt.getTime()) / 60_000;
+        (kot.readyAt!.getTime() - kitchenClockStart(kot).getTime()) / 60_000;
       const bucket = byStation.get(key) ?? { name, totalMinutes: 0, count: 0 };
       bucket.totalMinutes += minutes;
       bucket.count += 1;

@@ -1,6 +1,7 @@
 "use client";
 
-import { Check, Copy, Github, HardDrive, Terminal } from "lucide-react";
+import { Check, Copy, HardDrive, Terminal } from "lucide-react";
+import { Github } from "./github-icon";
 import { useState } from "react";
 import { AnimatedCounter } from "@/components/marketing/animated-counter";
 import { Reveal, RevealGroup, RevealItem } from "@/components/marketing/reveal";
@@ -8,7 +9,7 @@ import { downloadHref, totalDownloads } from "@/lib/downloads";
 import { useDownloadStats } from "@/hooks/use-download-stats";
 
 const INSTALL_COMMAND =
-  "git clone https://github.com/Raktim94/nodedr-restaurant-pos.git && cd nodedr-restaurant-pos && ./install.sh";
+  "git clone https://github.com/Raktim94/orderrestro.git && cd orderrestro && ./install.sh";
 
 const channels = [
   {

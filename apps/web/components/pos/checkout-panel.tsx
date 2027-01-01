@@ -2,6 +2,7 @@
 
 import { uuid } from "@/lib/uuid";
 import { useStaffFormat } from "@/hooks/use-staff-format";
+import { splitShare } from "@/lib/split-share";
 import { useI18n } from "@/lib/i18n/context";
 import { QR_SCHEMES, buildQrPayload, kitchenProgress, qrConfigOf, type PaymentMethodDto } from "@nodedr-restaurant/types";
 import { CheckCircle2, ChefHat, Pencil, Printer, QrCode } from "lucide-react";
@@ -249,6 +250,7 @@ export function CheckoutPanel({
   const entered = parseMoney(amountText);
   const plan = planPayment({ remaining: remainingDue, entered, method });
   const split = Math.max(1, Math.floor(Number(splitCount) || 1));
+  const { guestsLeft, share: sharePerGuest } = splitShare(balance, split, live?.payments?.length ?? 0);
 
   const checkGiftCard = async () => {
     if (!giftCardCode) return;
@@ -520,7 +522,7 @@ export function CheckoutPanel({
           </div>
         </div>
         {!locked && (
-          <p className="mt-2 rounded-lg bg-secondary/60 px-3 py-2 text-xs text-muted-foreground">
+          <p className="mt-2 rounded-lg bg-secondary/60 px-3 py-2 text-xs text-muted-foreground lg:[@media(max-height:860px)]:hidden">
             {t("No need to pay right now — use the buttons at the top to go back, and bill this one later from here or the Tables page.")}
           </p>
         )}
@@ -877,7 +879,14 @@ export function CheckoutPanel({
             </div>
           </div>
           {split > 1 && bill && (
-            <p className="-mt-2 text-center text-xs text-muted-foreground">{t("{formatCurrency} each — enter each guest's share as a part payment, or collect separately and complete payment once for the whole table.", { formatCurrency: fmt.currency(round2(balance / split)) })}</p>
+            // Guests who already paid a part drop out of the split, so the balance
+            // is shared only among those still to pay (paying $5 of $10 between two
+            // leaves the second guest owing $5, not $2.50).
+            guestsLeft <= 1 ? (
+              <p className="-mt-2 text-center text-xs text-muted-foreground">{t("Last guest owes {formatCurrency}.", { formatCurrency: fmt.currency(balance) })}</p>
+            ) : (
+              <p className="-mt-2 text-center text-xs text-muted-foreground">{t("{formatCurrency} each — enter each guest's share as a part payment, or collect separately and complete payment once for the whole table.", { formatCurrency: fmt.currency(sharePerGuest) })}</p>
+            )
           )}
         </>
       )}
@@ -887,7 +896,9 @@ export function CheckoutPanel({
           counter mode leads with Print (its copy already says PAID vs
           payment pending from the server figures); kitchen mode keeps
           Complete payment primary. */}
-      <div className="sticky bottom-0 z-10 -mx-1 bg-card px-1 pb-1 pt-2 max-lg:border-t max-lg:border-border max-lg:shadow-[0_-8px_12px_-10px_rgba(0,0,0,0.25)]">
+      {/* On a short desktop window (a laptop browser) this block is taller than the room left and would cover the
+          payment methods, so only the pay button stays pinned there and the rest scrolls with the panel. */}
+      <div className="sticky bottom-0 z-10 -mx-1 bg-card px-1 pb-1 pt-2 lg:[@media(max-height:860px)]:contents max-lg:border-t max-lg:border-border max-lg:shadow-[0_-8px_12px_-10px_rgba(0,0,0,0.25)]">
         <div className="flex flex-col gap-3 border-t border-border pt-4">
         <BillSummary bill={bill} giftCardApplied={giftCardApplied} pending={repricing || billQuery.isFetching} />
 
@@ -930,23 +941,25 @@ export function CheckoutPanel({
             {phone ? t("Print bill / Save PDF") : t("Print bill")}
           </Button>
         )}
-        <Button
-          className="h-12 w-full text-base"
-          disabled={
-            checkout.isPending || !bill || repricing || billQuery.isFetching || !plan.valid
-          }
-          onClick={handleCheckout}
-        >
-          {checkout.isPending
-            ? t("Processing…")
-            : plan.partial
-              ? partialLabel
-              : plan.change > 0
-                ? t("Complete payment · change {formatCurrency}", { formatCurrency: fmt.currency(plan.change) })
-                : bill
-                  ? t("Complete payment · {formatCurrency}", { formatCurrency: fmt.currency(bill.totalDue) })
-                  : t("Complete payment")}
-        </Button>
+        <div className="shrink-0 bg-card lg:[@media(max-height:860px)]:sticky lg:[@media(max-height:860px)]:bottom-0 lg:[@media(max-height:860px)]:z-10">
+          <Button
+            className="h-12 w-full text-base"
+            disabled={
+              checkout.isPending || !bill || repricing || billQuery.isFetching || !plan.valid
+            }
+            onClick={handleCheckout}
+          >
+            {checkout.isPending
+              ? t("Processing…")
+              : plan.partial
+                ? partialLabel
+                : plan.change > 0
+                  ? t("Complete payment · change {formatCurrency}", { formatCurrency: fmt.currency(plan.change) })
+                  : bill
+                    ? t("Complete payment · {formatCurrency}", { formatCurrency: fmt.currency(bill.totalDue) })
+                    : t("Complete payment")}
+          </Button>
+        </div>
       </div>
       <BillShareDialog
         orderId={shareOrderId ?? ""}
@@ -992,7 +1005,7 @@ function BillSummary({
             accent
           />
         )}
-        <Row label={t("Tax (included)")} value={fmt.currency(bill.taxAmount)} muted />
+        {bill.taxAmount > 0 && <Row label={t("Tax (included)")} value={fmt.currency(bill.taxAmount)} muted />}
         {bill.loyaltyDiscountAmount > 0 && (
           <Row
             label={t("Loyalty ({loyaltyPointsRedeemed} pts)", { loyaltyPointsRedeemed: bill.loyaltyPointsRedeemed })}

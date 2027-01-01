@@ -66,6 +66,8 @@ export const branchSettingsSchema = z.object({
   // Kitchen ticket mode: KDS (default, generates kitchen tickets) or BILL_ONLY
   // (counter service — no kitchen tickets for ANY channel, orders are bills only).
   ticketMode: z.enum(["KDS", "BILL_ONLY"]).optional(),
+  // Bar fields and menus show only for BAR and RESTAURANT_BAR.
+  businessType: z.enum(["RESTAURANT", "BAR", "RESTAURANT_BAR"]).optional(),
   // Fast kitchen flow (KDS branches): NEW tickets may jump straight to
   // PREPARING ("Start cooking") instead of ACCEPTED first.
   kdsFastFlow: z.boolean().optional(),
@@ -79,6 +81,8 @@ export const branchSettingsSchema = z.object({
   printerPaperWidthMm: z.union([z.literal(58), z.literal(80)]).optional(),
   printerCodepage: z.enum(["CP437", "CP850", "CP858", "CP1252"]).optional(),
   printerColumns: z.number().int().min(20).max(64).nullable().optional(),
+  // Opt-in raster bit-image printing for scripts the printer's code page lacks.
+  printerRasterMode: z.boolean().optional(),
   // How the server reaches the thermal printer: USB attached to the server,
   // or a network printer (raw ESC/POS over TCP, normally port 9100).
   printerConnection: z.enum(["USB", "NETWORK"]).optional(),

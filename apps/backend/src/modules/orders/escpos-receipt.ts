@@ -1,9 +1,12 @@
 // Builds raw ESC/POS jobs for direct-USB thermal printing from this app's
 // Order data (receipt.html.ts / kot.html.ts render the same data as HTML for
-// the browser-print fallback). Everything is native printer text: items,
-// quantities, modifiers, notes and totals use the printer's own fonts with
-// ESC/POS alignment, bold and size commands, never a bitmap. Layout, wrapping,
-// code page handling and the end-of-job reset live in escpos/encoder.ts.
+// the browser-print fallback). By default everything is native printer text:
+// items, quantities, modifiers, notes and totals use the printer's own fonts
+// with ESC/POS alignment, bold and size commands, never a bitmap. When
+// `profile.raster` is enabled (opt-in branch setting), the same layout is
+// rendered with a system Unicode font into GS v 0 bit images instead (see
+// escpos/raster.ts). Layout, wrapping, code page handling and the end-of-job
+// reset live in escpos/encoder.ts.
 //
 // Multi-region tax (2026-09-27): same regime/mode-aware labeling as
 // receipt.html.ts. order.subtotal/taxAmount/totalAmount are unchanged here
@@ -17,6 +20,7 @@ import {
   type TaxRegime,
 } from '@nodedr-restaurant/types';
 import { moneyFormatter } from '../../common/money';
+import { receiptTaxBreakdown } from '../../common/tax-breakdown';
 import {
   CMD,
   EscposWriter,
@@ -147,6 +151,7 @@ export function buildReceiptEscPosJob({
       .map((part) => {
         if (part.type !== 'currency') return part.value.replace(/\u00a0/g, ' ');
         if (currency.toUpperCase() === 'INR') return 'Rs.';
+        if (profile.raster) return part.value;
         return [...part.value].every((c) => w.has(c))
           ? part.value
           : `${currency} `;
@@ -221,9 +226,23 @@ export function buildReceiptEscPosJob({
       );
     }
     if (order.taxAmount > 0) {
-      // Prices are tax-inclusive - this is a breakup of tax already inside
-      // the total above, not an additional charge (see ARCHITECTURE.md).
-      if (TAX_REGIME_PRESETS[branch.taxRegime].splitCgstSgst) {
+      // Prices are tax-inclusive - breakup of tax already inside the total
+      // above, not an additional charge (see ARCHITECTURE.md). Mixed-rate
+      // bills list net + tax per rate; single-rate keeps the compact layout.
+      const rateRows = receiptTaxBreakdown(order.items, order.taxAmount);
+      const splitGst = TAX_REGIME_PRESETS[branch.taxRegime].splitCgstSgst;
+      if (rateRows.length > 1) {
+        for (const r of rateRows) {
+          w.row(`Net @ ${r.ratePercent}%`, money(r.net));
+          if (splitGst) {
+            const half = Math.round((r.tax / 2 + Number.EPSILON) * 100) / 100;
+            w.row(`CGST @ ${r.ratePercent}%`, money(half));
+            w.row(`SGST @ ${r.ratePercent}%`, money(r.tax - half));
+          } else {
+            w.row(`${taxLabel} @ ${r.ratePercent}% (incl.)`, money(r.tax));
+          }
+        }
+      } else if (splitGst) {
         const half =
           Math.round((order.taxAmount / 2 + Number.EPSILON) * 100) / 100;
         w.row('CGST (incl.)', money(half));

@@ -48,6 +48,7 @@ export interface BranchSettings {
   serviceChargePercent: string;
   serviceChargeFlat: string;
   ticketMode: "KDS" | "BILL_ONLY";
+  businessType: "RESTAURANT" | "BAR" | "RESTAURANT_BAR";
   kdsFastFlow: boolean;
   customerOrderingPaused: boolean;
   autoConfirmOrders: boolean;
@@ -58,6 +59,7 @@ export interface BranchSettings {
   printerPaperWidthMm: 58 | 80;
   printerCodepage: "CP437" | "CP850" | "CP858" | "CP1252";
   printerColumns: number | null;
+  printerRasterMode: boolean;
   printerConnection: "USB" | "NETWORK";
   printerHost: string | null;
   printerPort: number;
@@ -89,7 +91,7 @@ export type DisplayRestaurant = Pick<
 >;
 export type DisplayBranch = Pick<
   BranchSettings,
-  | "id" | "name" | "address" | "phone" | "gstNumber" | "country" | "taxRegime" | "taxMode" | "taxLabel" | "taxId" | "ticketMode" | "kdsFastFlow" | "customerOrderingPaused"
+  | "id" | "name" | "address" | "phone" | "gstNumber" | "country" | "taxRegime" | "taxMode" | "taxLabel" | "taxId" | "ticketMode" | "businessType" | "kdsFastFlow" | "customerOrderingPaused"
 >;
 
 export function useDisplaySettings(branchId: string | null) {

@@ -7,7 +7,9 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { StaffApiKeyGuard } from '../common/guards/staff-api-key.guard';
 import type { AuthenticatedRequest } from '../common/types/authenticated-request';
@@ -29,10 +31,23 @@ import { McpToolsBuilder } from './mcp-tools.builder';
 export class McpController {
   constructor(private readonly toolsBuilder: McpToolsBuilder) {}
 
+  // A runaway agent loop should hit a ceiling, not the database.
+  @Throttle({ default: { limit: 240, ttl: 60_000 } })
   @Post()
   async handlePost(@Req() req: Request, @Res() res: Response) {
     const user = (req as AuthenticatedRequest).user;
-    const server = this.toolsBuilder.build(user);
+    await this.serve(this.toolsBuilder.build(user), req, res);
+  }
+
+  // Opt-in: same key, same permissions, a far smaller tool list.
+  @Throttle({ default: { limit: 240, ttl: 60_000 } })
+  @Post('compact')
+  async handleCompact(@Req() req: Request, @Res() res: Response) {
+    const user = (req as AuthenticatedRequest).user;
+    await this.serve(this.toolsBuilder.buildCompact(user), req, res);
+  }
+
+  private async serve(server: McpServer, req: Request, res: Response) {
     try {
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
@@ -54,7 +69,7 @@ export class McpController {
     }
   }
 
-  @Get()
+  @Get(['', 'compact'])
   handleGet(@Res() res: Response) {
     res.status(405).json({
       jsonrpc: '2.0',
@@ -66,7 +81,7 @@ export class McpController {
     });
   }
 
-  @Delete()
+  @Delete(['', 'compact'])
   handleDelete(@Res() res: Response) {
     res.status(405).json({
       jsonrpc: '2.0',

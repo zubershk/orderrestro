@@ -44,6 +44,24 @@ import { Button } from "@/components/ui/button";
 import { api, ApiError } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+// What a saved line costs and is called today. Kept outside the component: these branches inline made
+// the linter's path analysis run for tens of minutes.
+function reorderPricing(
+  mi: MenuItem,
+  item: { portion?: string | null; stockPerUnit?: string | null; weightGrams?: number | null },
+) {
+  const portionKind: "HALF" | "FULL" | undefined =
+    item.portion === "HALF" || item.portion === "FULL" ? item.portion : undefined;
+  // The same pour size is found again by the stock it takes.
+  const serving =
+    item.stockPerUnit == null ? undefined : mi.servings?.find((s) => Number(s.quantity) === Number(item.stockPerUnit));
+  let base = Number(mi.price);
+  if (serving) base = Number(serving.price);
+  else if (item.weightGrams != null) base = Math.round(((Number(mi.weightPricePerKg ?? 0) * item.weightGrams) / 1000) * 100) / 100;
+  else if (portionKind === "HALF" && mi.halfPrice != null) base = Number(mi.halfPrice);
+  return { portionKind, serving, base, name: serving ? `${mi.name} (${serving.name})` : mi.name };
+}
+
 export default function PosPage() {
   const { branchId } = useBranch();
   return (
@@ -325,14 +343,7 @@ function PosPageInner() {
           .find((m) => m.id === id);
         return sum + (mod ? Number(mod.priceAdjustment) : 0);
       }, 0);
-      const portionKind =
-        item.portion === "HALF" || item.portion === "FULL" ? item.portion : undefined;
-      const base =
-        item.weightGrams != null
-          ? (Math.round(((Number(mi.weightPricePerKg ?? 0) * item.weightGrams) / 1000) * 100) / 100)
-          : portionKind === "HALF" && mi.halfPrice != null
-            ? Number(mi.halfPrice)
-            : Number(mi.price);
+      const { portionKind, serving, base, name } = reorderPricing(mi, item);
       const courseId =
         item.courseId && activeCourses.some((c) => c.id === item.courseId)
           ? item.courseId
@@ -353,6 +364,7 @@ function PosPageInner() {
         item.tareWeightGrams ?? undefined,
         comboSelections,
         item.kitchenNote ?? undefined,
+        serving?.id,
       );
       const dup = rebuilt.find((l) => l.key === rawKey);
       if (dup && item.weightGrams == null) {
@@ -373,7 +385,8 @@ function PosPageInner() {
       rebuilt.push({
         key: lineKey,
         menuItemId: mi.id,
-        name: mi.name,
+        name,
+        servingId: serving?.id,
         unitPrice: toInclusivePrice(base + modifierTotal, Number(mi.taxRatePercent ?? 0), taxMode),
         quantity: item.quantity,
         modifierIds,
@@ -448,8 +461,9 @@ function PosPageInner() {
     weighing?: Weighing,
     comboSelections?: ComboSelection[],
     kitchenNote?: string,
+    servingId?: string,
   ) => {
-    const key = cartLineKey(menuItemId, modifierIds, portion, courseId, weightGrams, diner?.seatNumber, diner?.allergyNote, weighing?.grossWeightGrams, weighing?.tareWeightGrams, comboSelections, kitchenNote);
+    const key = cartLineKey(menuItemId, modifierIds, portion, courseId, weightGrams, diner?.seatNumber, diner?.allergyNote, weighing?.grossWeightGrams, weighing?.tareWeightGrams, comboSelections, kitchenNote, servingId);
     setLines((prev) => {
       // Weighed lines never merge into a quantity: each weighing is its
       // own line (the server only accepts quantity 1 for them).
@@ -470,9 +484,43 @@ function PosPageInner() {
           suffix += 1;
         }
       }
-      return [...prev, { key: lineKey, menuItemId, name, unitPrice, quantity: 1, modifierIds, modifierLabel, comboSelections, portion, courseId, courseName: courseId ? courseNameById.get(courseId) : undefined, weightGrams, seatNumber: diner?.seatNumber, allergyNote: diner?.allergyNote, grossWeightGrams: weighing?.grossWeightGrams, tareWeightGrams: weighing?.tareWeightGrams, kitchenNote }];
+      return [...prev, { key: lineKey, menuItemId, name, unitPrice, quantity: 1, modifierIds, modifierLabel, comboSelections, portion, courseId, courseName: courseId ? courseNameById.get(courseId) : undefined, weightGrams, seatNumber: diner?.seatNumber, allergyNote: diner?.allergyNote, grossWeightGrams: weighing?.grossWeightGrams, tareWeightGrams: weighing?.tareWeightGrams, kitchenNote, servingId }];
     });
     setCartAnnouncement(translate("{name} added to cart", { name }));
+  };
+
+  // "Back to this table": leave the payment view but stay on the same table and
+  // the same bill, so staff can add another round now or take payment later.
+  // The sent items are already on the bill; unsent drafts of other tables stay.
+  const backToTable = () => {
+    if (!activeOrder || orderType !== "DINE_IN" || !tableId) return;
+    const billId = activeOrder.id;
+    setActiveOrder(null);
+    setActiveCustomer(null);
+    setCreatedWithCustomer(false);
+    setJustSent(false);
+    setLines([]);
+    setCartOpen(false);
+    setSelectedBillId(billId);
+  };
+
+  const resetForNewOrder = () => {
+    setJustSent(false);
+    setActiveOrder(null);
+    setAddTargetId(null);
+    setCartOpen(false);
+    // The sent cart is gone; other tables' unsent drafts stay.
+    setLines([]);
+    setSelectedBillId(null);
+    setTableIdRaw("");
+    setActiveCustomer(null);
+    setCartCustomer(null);
+    setRemovedCustomerDigits(null);
+    setCreatedWithCustomer(false);
+    setDineInPhone("");
+    setDelivery({ customerName: "", address: "", pincode: "", phone: "" });
+    setTakeaway({ customerName: "", phone: "" });
+    setScheduledFor("");
   };
 
   const handleSelect = (item: MenuItem) => {
@@ -481,7 +529,14 @@ function PosPageInner() {
       toast.warning(`${item.name} · ${pause}`);
       return;
     }
-    if (item.modifierGroups.length > 0 || item.halfPrice != null || item.soldByWeight || (item.isCombo && item.comboMaxSelect > 0)) {
+    // A dish tapped while the sent bill is showing went into a hidden cart that
+    // the "Back" buttons then emptied. Leave that view first, so it is kept:
+    // same table and bill for dine-in, otherwise a new order.
+    if (activeOrder) {
+      if (orderType === "DINE_IN" && tableId) backToTable();
+      else resetForNewOrder();
+    }
+    if (item.modifierGroups.length > 0 || item.halfPrice != null || !!item.servings?.length || item.soldByWeight || (item.isCombo && item.comboMaxSelect > 0)) {
       setPickerItem(item);
       return;
     }
@@ -534,7 +589,7 @@ function PosPageInner() {
     return () => window.removeEventListener("keydown", onKey);
   }, [translate, pickerItem]);
 
-  const handleModifierConfirm = (modifierIds: string[], modifierLabel: string, portion?: Portion, weightGrams?: number, diner?: DinerAssignment, weighing?: Weighing, comboSelections?: ComboSelection[]) => {
+  const handleModifierConfirm = (modifierIds: string[], modifierLabel: string, portion?: Portion, weightGrams?: number, diner?: DinerAssignment, weighing?: Weighing, comboSelections?: ComboSelection[], servingId?: string) => {
     if (!pickerItem || pauseLabels.has(pickerItem.id)) return;
     const modifierTotal = modifierIds.reduce((sum, id) => {
       const mod = pickerItem.modifierGroups
@@ -542,16 +597,19 @@ function PosPageInner() {
         .find((m) => m.id === id);
       return sum + (mod ? Number(mod.priceAdjustment) : 0);
     }, 0);
+    const serving = pickerItem.servings?.find((s) => s.id === servingId);
     // Weighed charge mirrors the server formula for display; the server
     // recomputes authoritatively from weightGrams + the menu per-kg price.
     const base =
       weightGrams != null
         ? Math.round(((Number(pickerItem.weightPricePerKg ?? 0) * weightGrams) / 1000) * 100) / 100
-        : (portion?.customPrice ??
-          (portion?.kind === "HALF" ? Number(pickerItem.halfPrice) : Number(pickerItem.price)));
+        : serving
+          ? Number(serving.price)
+          : (portion?.customPrice ??
+            (portion?.kind === "HALF" ? Number(pickerItem.halfPrice) : Number(pickerItem.price)));
     addLine(
       pickerItem.id,
-      pickerItem.name,
+      serving ? `${pickerItem.name} (${serving.name})` : pickerItem.name,
       toInclusivePrice(
         base + modifierTotal,
         Number(pickerItem.taxRatePercent ?? 0),
@@ -565,6 +623,8 @@ function PosPageInner() {
       diner,
       weighing,
       comboSelections,
+      undefined,
+      serving?.id,
     );
   };
 
@@ -578,7 +638,7 @@ function PosPageInner() {
     setLines((prev) => {
       const edited = prev.find((l) => l.key === key);
       if (!edited) return prev;
-      const targetKey = cartLineKey(edited.menuItemId, edited.modifierIds, edited.portion, edited.courseId, edited.weightGrams, seatNumber, allergyNote, edited.grossWeightGrams, edited.tareWeightGrams, edited.comboSelections, edited.kitchenNote);
+      const targetKey = cartLineKey(edited.menuItemId, edited.modifierIds, edited.portion, edited.courseId, edited.weightGrams, seatNumber, allergyNote, edited.grossWeightGrams, edited.tareWeightGrams, edited.comboSelections, edited.kitchenNote, edited.servingId);
       // Another line may already carry the edited configuration (same item
       // apart from seat/allergy). Reusing its key would make both rows share
       // increment/remove actions, so resolve the collision first.
@@ -619,7 +679,7 @@ function PosPageInner() {
     setLines((prev) => {
       const edited = prev.find((l) => l.key === key);
       if (!edited) return prev;
-      const targetKey = cartLineKey(edited.menuItemId, edited.modifierIds, edited.portion, edited.courseId, edited.weightGrams, edited.seatNumber, edited.allergyNote, edited.grossWeightGrams, edited.tareWeightGrams, edited.comboSelections, kitchenNote);
+      const targetKey = cartLineKey(edited.menuItemId, edited.modifierIds, edited.portion, edited.courseId, edited.weightGrams, edited.seatNumber, edited.allergyNote, edited.grossWeightGrams, edited.tareWeightGrams, edited.comboSelections, kitchenNote, edited.servingId);
       const existing = prev.find((l) => l.key !== key && l.key === targetKey);
       if (!existing) {
         return prev.map((l) => (l.key !== key ? l : { ...l, key: targetKey, kitchenNote }));
@@ -641,7 +701,7 @@ function PosPageInner() {
     setLines((prev) => {
       const edited = prev.find((l) => l.key === key);
       if (!edited) return prev;
-      const targetKey = cartLineKey(edited.menuItemId, edited.modifierIds, edited.portion, courseId, edited.weightGrams, edited.seatNumber, edited.allergyNote, edited.grossWeightGrams, edited.tareWeightGrams, edited.comboSelections, edited.kitchenNote);
+      const targetKey = cartLineKey(edited.menuItemId, edited.modifierIds, edited.portion, courseId, edited.weightGrams, edited.seatNumber, edited.allergyNote, edited.grossWeightGrams, edited.tareWeightGrams, edited.comboSelections, edited.kitchenNote, edited.servingId);
       // Another row may already hold this exact configuration (e.g. two
       // identical weighings moving courses): reusing its key would make
       // both rows share increment/remove/note actions, so uniquify.
@@ -714,6 +774,7 @@ function PosPageInner() {
         ? { grossWeightGrams: l.grossWeightGrams, tareWeightGrams: l.tareWeightGrams ?? 0 }
         : {}),
       ...(l.comboSelections?.length ? { comboSelections: l.comboSelections } : {}),
+      ...(l.servingId ? { servingId: l.servingId } : {}),
       ...(l.kitchenNote ? { kitchenNote: l.kitchenNote } : {}),
       ...(l.portion
         ? {
@@ -822,21 +883,6 @@ function PosPageInner() {
     }
   };
 
-  // "Back to this table": leave the payment view but stay on the same table and
-  // the same bill, so staff can add another round now or take payment later.
-  // The sent items are already on the bill; unsent drafts of other tables stay.
-  const backToTable = () => {
-    if (!activeOrder || orderType !== "DINE_IN" || !tableId) return;
-    const billId = activeOrder.id;
-    setActiveOrder(null);
-    setActiveCustomer(null);
-    setCreatedWithCustomer(false);
-    setJustSent(false);
-    setLines([]);
-    setCartOpen(false);
-    setSelectedBillId(billId);
-  };
-
   // Leave add-items mode and return to the bill's checkout view (from the
   // cart banner's "Back to bill"): unsent additions are discarded.
   const backToBill = () => {
@@ -850,24 +896,6 @@ function PosPageInner() {
     setCartOpen(true);
   };
 
-  const resetForNewOrder = () => {
-    setJustSent(false);
-    setActiveOrder(null);
-    setAddTargetId(null);
-    setCartOpen(false);
-    // The sent cart is gone; other tables' unsent drafts stay.
-    setLines([]);
-    setSelectedBillId(null);
-    setTableIdRaw("");
-    setActiveCustomer(null);
-    setCartCustomer(null);
-    setRemovedCustomerDigits(null);
-    setCreatedWithCustomer(false);
-    setDineInPhone("");
-    setDelivery({ customerName: "", address: "", pincode: "", phone: "" });
-    setTakeaway({ customerName: "", phone: "" });
-    setScheduledFor("");
-  };
 
   const handleTablePick = (table: RestaurantTable) => setTableId(table.id);
 
@@ -1031,7 +1059,7 @@ function PosPageInner() {
             {activeOrder && (
               <div
                 role="status"
-                className="mb-3 flex flex-col gap-2 rounded-xl border border-success/30 bg-success/10 p-3"
+                className="mb-3 flex flex-col gap-2 rounded-xl border border-success/30 bg-success/10 p-3 lg:[@media(max-height:860px)]:mb-2 lg:[@media(max-height:860px)]:gap-1 lg:[@media(max-height:860px)]:p-2"
               >
                 <p className="text-sm font-medium text-foreground">
                   {justSent ? translate("Order #{orderNumber} sent to kitchen", { orderNumber: activeOrder.orderNumber }) : translate("Bill #{orderNumber}", { orderNumber: activeOrder.orderNumber })}
@@ -1041,13 +1069,13 @@ function PosPageInner() {
                 </p>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {orderType === "DINE_IN" && tableId && (
-                    <Button type="button" variant="outline" className="h-11" onClick={backToTable}>
+                    <Button type="button" variant="outline" className="h-11 lg:[@media(max-height:860px)]:h-9" onClick={backToTable}>
                       {translate("Back to this table")}
                     </Button>
                   )}
                   <Button
                     type="button"
-                    className={cn("h-11", !(orderType === "DINE_IN" && tableId) && "sm:col-span-2")}
+                    className={cn("h-11 lg:[@media(max-height:860px)]:h-9", !(orderType === "DINE_IN" && tableId) && "sm:col-span-2")}
                     onClick={resetForNewOrder}
                   >
                     {translate("Back to POS menu")}
@@ -1124,7 +1152,6 @@ function PosPageInner() {
                 scheduledFor={scheduledFor}
                 onScheduledForChange={setScheduledFor}
                 branchId={branchId}
-                taxMode={taxMode}
                 ticketMode={ticketMode}
                 courses={activeCourses}
                 onCourseChange={updateLineCourse}

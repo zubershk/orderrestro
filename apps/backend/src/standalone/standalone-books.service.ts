@@ -1,3 +1,4 @@
+import { assertDateOpen } from '../modules/accounting/period-lock';
 import { round2 } from '../common/money';
 import {
   BadRequestException,
@@ -45,8 +46,10 @@ export class StandaloneBooksService {
   }
 
   async refund(user: SessionUser, branchId: string, dto: PhoneRefundDto) {
-    const done = await this.prisma.refund.findUnique({
-      where: { clientRequestId: dto.idempotencyKey },
+    // Scoped to this branch: the key is chosen by the phone, so another
+    // restaurant using the same value must not be told about our refund.
+    const done = await this.prisma.refund.findFirst({
+      where: { clientRequestId: dto.idempotencyKey, order: { branchId } },
       select: { id: true, amount: true },
     });
     if (done) return { status: 'duplicate', refundId: done.id };
@@ -77,11 +80,12 @@ export class StandaloneBooksService {
   }
 
   async expense(user: SessionUser, branchId: string, dto: PhoneExpenseDto) {
-    const done = await this.prisma.expense.findUnique({
-      where: { clientRequestId: dto.idempotencyKey },
+    const done = await this.prisma.expense.findFirst({
+      where: { clientRequestId: dto.idempotencyKey, branchId },
       select: { id: true },
     });
     if (done) return { status: 'duplicate', expenseId: done.id };
+    await assertDateOpen(this.prisma, branchId, dto.spentOn);
     if (dto.paidFromCash) {
       const closed = await this.prisma.cashClosing.findUnique({
         where: {

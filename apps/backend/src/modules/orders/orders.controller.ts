@@ -1,3 +1,4 @@
+import { assertMayAdjust, mayExceedDiscountCap } from './bill-adjust-guard';
 import {
   BadRequestException,
   Body,
@@ -92,11 +93,13 @@ function branchPrinterProfile(branch: {
   printerPaperWidthMm: number;
   printerCodepage: string;
   printerColumns: number | null;
+  printerRasterMode: boolean;
 }) {
   return resolveProfile({
     paperWidthMm: branch.printerPaperWidthMm,
     codepage: branch.printerCodepage,
     columns: branch.printerColumns,
+    raster: branch.printerRasterMode,
   });
 }
 
@@ -212,31 +215,6 @@ function upiFor(order: ReceiptData, overrides: BillOverrides) {
     balanceDue: overrides.balanceDue,
     isProvisional: overrides.isProvisional,
   });
-}
-
-// Typing a discount or coupon onto a bill needs discounts.apply, whether it is
-// being previewed, printed or charged.
-function assertMayAdjust(user: SessionUser, adj: BillPreviewDto) {
-  if (
-    ((adj.discountPercent ?? 0) > 0 ||
-      (adj.discountFlat ?? 0) > 0 ||
-      !!adj.couponCode) &&
-    !user.permissions.includes('discounts.apply')
-  ) {
-    throw new ForbiddenException(
-      'Missing permission to apply a discount at checkout',
-    );
-  }
-}
-
-// Owners and administrators are never capped; other roles need the explicit
-// discounts.unlimited grant (roles saved before it existed do not have it).
-function mayExceedDiscountCap(user: SessionUser): boolean {
-  return (
-    user.roleName === 'OWNER' ||
-    user.roleName === 'ADMINISTRATOR' ||
-    user.permissions.includes('discounts.unlimited')
-  );
 }
 
 @ApiTags('orders')
@@ -619,6 +597,7 @@ export class OrdersController {
           : await this.verifactu.qrForOrder(order.id),
         upi: upiFor(order, overrides),
       },
+      paperWidthMm: order.branch.printerPaperWidthMm,
     });
     res.type('html').send(html);
   }
@@ -670,6 +649,7 @@ export class OrdersController {
       branchName: order.branch.name,
       timeZone: storedTimeZone(order.branch.restaurant.timezone),
       order: toKotOrder(order),
+      paperWidthMm: order.branch.printerPaperWidthMm,
     });
     res.type('html').send(html);
   }
@@ -837,6 +817,7 @@ export class OrdersController {
         ? resolveProfile({
             paperWidthMm: Number(width),
             codepage: stored.codepage,
+            raster: stored.raster,
           })
         : stored;
     const job = buildReceiptEscPosJob({

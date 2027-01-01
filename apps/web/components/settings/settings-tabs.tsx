@@ -31,6 +31,7 @@ const TABS: SettingsTab[] = [
   { labelKey: "settings.tab.phones", href: "/settings/devices", permission: "users.manage" },
   { labelKey: "settings.tab.customerScreen", href: "/settings/customer-screen", permission: "settings.manage" },
   { labelKey: "settings.tab.buzzers", href: "/settings/buzzers", permission: "settings.manage" },
+  { labelKey: "settings.tab.stations", href: "/settings/stations", permission: "menu.manage" },
   { labelKey: "settings.tab.simulator", href: "/simulator", permission: "settings.manage" },
   { labelKey: "settings.tab.integrations", href: "/settings/integrations", permission: "settings.manage" },
   { labelKey: "settings.tab.payments", href: "/settings/payment-gateways", permission: "settings.manage" },
@@ -38,6 +39,7 @@ const TABS: SettingsTab[] = [
   { labelKey: "settings.tab.security", href: "/settings/security" },
   { labelKey: "settings.tab.webhooks", href: "/settings/webhooks", permission: "settings.manage" },
   { labelKey: "settings.tab.verifactu", href: "/settings/verifactu", permission: "settings.manage", country: "ES" },
+  { labelKey: "settings.tab.mydata", href: "/settings/mydata", permission: "settings.manage", country: "GR" },
 ];
 
 export function SettingsTabs() {

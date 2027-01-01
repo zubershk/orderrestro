@@ -6,11 +6,13 @@ import { iyzicoAdapter } from './iyzico.adapter';
 import { komojuAdapter } from './komoju.adapter';
 import { midtransAdapter } from './midtrans.adapter';
 import { mollieAdapter } from './mollie.adapter';
+import { nanoAdapter } from './nano.adapter';
 import { moyasarAdapter } from './moyasar.adapter';
 import { openPixAdapter } from './openpix.adapter';
 import { razorpayAdapter } from './razorpay.adapter';
 import { squareAdapter } from './square.adapter';
 import { stripeAdapter } from './stripe.adapter';
+import { stripeTerminalAdapter } from './stripe-terminal.adapter';
 import { xenditAdapter } from './xendit.adapter';
 import { yookassaAdapter } from './yookassa.adapter';
 
@@ -18,6 +20,7 @@ import { yookassaAdapter } from './yookassa.adapter';
 const ADAPTERS: PaymentGatewayAdapter[] = [
   razorpayAdapter,
   stripeAdapter,
+  stripeTerminalAdapter,
   cashfreeAdapter,
   mpesaAdapter,
   mercadoPagoAdapter,
@@ -30,6 +33,7 @@ const ADAPTERS: PaymentGatewayAdapter[] = [
   squareAdapter,
   yookassaAdapter,
   komojuAdapter,
+  nanoAdapter,
 ];
 const BY_KEY = new Map(ADAPTERS.map((a) => [a.key, a]));
 

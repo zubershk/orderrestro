@@ -54,6 +54,12 @@ export interface IntegrationProvider {
   readonly key: string;
   readonly name: string;
   readonly category: IntegrationCategory;
+  /**
+   * ISO 3166-1 alpha-2 countries this provider is for. Omitted = offered everywhere.
+   * A restaurant sees it when one of its branches is in a listed country, or when it
+   * is already connected, so narrowing a list never hides a working connection.
+   */
+  readonly countries?: readonly string[];
   readonly description: string;
   readonly capabilities: ProviderCapabilities;
   readonly credentialFields: CredentialField[];
@@ -63,6 +69,9 @@ export interface IntegrationProvider {
   readonly accountIdOptional?: boolean;
   /** Honest note about what must exist outside OrderRestro before this works. */
   readonly requirements?: string;
+
+  /** Inbound calls carry the secret in a header instead of an HMAC signature. */
+  readonly headerSecret?: boolean;
 
   /** Check the saved credentials against the platform. Must never claim success it did not observe. */
   testConnection(ctx: ProviderContext): Promise<TestResult>;

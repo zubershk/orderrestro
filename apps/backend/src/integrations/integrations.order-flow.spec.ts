@@ -193,6 +193,7 @@ function build(
     { emitForBranch: jest.fn() } as never,
     {} as never,
     {} as never,
+    {} as never,
     // Explicit customerId (set by the integrations flow itself) always wins;
     // phone resolution is covered by the customers service specs.
     { resolveForOrder } as never,
@@ -204,6 +205,8 @@ function build(
     {} as never,
     {} as never,
     { publicSummaries: jest.fn().mockResolvedValue({}) } as never,
+    {} as never,
+    {} as never,
   );
   return {
     service,

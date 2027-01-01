@@ -7,6 +7,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   UploadedFile,
   UseInterceptors,
@@ -17,7 +18,11 @@ import { ApiTags } from '@nestjs/swagger';
 import {
   courseSchema,
   menuCategorySchema,
-  menuItemSchema,
+  createMenuItemSchema,
+  newDrinkSchema,
+  setServingsSchema,
+  type NewDrinkDto,
+  type SetServingsDto,
   menuItemPauseSchema,
   type MenuItemPauseDto,
   modifierGroupSchema,
@@ -25,6 +30,7 @@ import {
   stationSchema,
   updateMenuCategorySchema,
   updateMenuItemSchema,
+  updateModifierGroupSchema,
   updateCourseSchema,
   type SessionUser,
 } from '@nodedr-restaurant/types';
@@ -182,6 +188,12 @@ export class MenuController {
 
   // --- Menu items -----------------------------------------------------------
 
+  @Auth('menu.manage')
+  @Get('branch-availability')
+  branchAvailability(@CurrentUser() user: SessionUser) {
+    return this.menuService.branchAvailability(user.restaurantId);
+  }
+
   @Auth('menu.view')
   @Get('items')
   async listItems(
@@ -206,7 +218,7 @@ export class MenuController {
 
   @Auth('menu.manage')
   @Post('items')
-  @UsePipes(new ZodValidationPipe(menuItemSchema))
+  @UsePipes(new ZodValidationPipe(createMenuItemSchema))
   async createItem(
     @CurrentUser() user: SessionUser,
     @Query('branchId') branchId: string,
@@ -214,6 +226,36 @@ export class MenuController {
   ) {
     await this.branchAccess.assertAccess(user.restaurantId, branchId);
     return this.menuService.createItem(branchId, body as never);
+  }
+
+  @Auth('menu.manage', 'inventory.manage')
+  @Post('drinks')
+  @UsePipes(new ZodValidationPipe(newDrinkSchema))
+  async createDrink(
+    @CurrentUser() user: SessionUser,
+    @Query('branchId') branchId: string,
+    @Body() body: unknown,
+  ) {
+    await this.branchAccess.assertAccess(user.restaurantId, branchId);
+    return this.menuService.createDrink(branchId, user.id, body as NewDrinkDto);
+  }
+
+  @Auth('menu.manage')
+  @Put('items/:id/servings')
+  @UsePipes(new ZodValidationPipe(setServingsSchema))
+  async setServings(
+    @CurrentUser() user: SessionUser,
+    @Query('branchId') branchId: string,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    await this.branchAccess.assertAccess(user.restaurantId, branchId);
+    return this.menuService.setServings(
+      branchId,
+      id,
+      user.id,
+      (body as SetServingsDto).servings,
+    );
   }
 
   @Auth('menu.manage')
@@ -312,6 +354,7 @@ export class MenuController {
 
   @Auth('menu.manage')
   @Patch('modifier-groups/:id')
+  @UsePipes(new ZodValidationPipe(updateModifierGroupSchema))
   async updateModifierGroup(
     @CurrentUser() user: SessionUser,
     @Query('branchId') branchId: string,

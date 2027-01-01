@@ -24,10 +24,12 @@
 The root Next.js layout reads a per-request CSP nonce, so HTML pages are rendered
 dynamically instead of being statically prerendered or shared-cached. This is required
 to keep each document's script nonces aligned with its response policy. Immutable
-build assets remain cacheable. The policy stays **report-only** during rollout;
-bounded, sanitized reports go to a same-origin web route without a database dependency.
+build assets remain cacheable. The policy is **enforced** by default; setting
+`CSP_REPORT_ONLY=true` on the web process returns to observing while a
+compatibility problem is investigated. Bounded, sanitized reports go to a
+same-origin web route without a database dependency.
 See [WEB-CSP.md](docs/WEB-CSP.md) for compatibility exceptions, the rendering cost,
-reverse-proxy/cache requirements and the checks needed before enforcement.
+reverse-proxy/cache requirements and rollback guidance.
 
 ## Why NestJS over the Express pattern `nodedr-pos` uses
 
@@ -156,7 +158,7 @@ represent, so the API keeps them apart and enforces each on the server.
 ## Monorepo layout
 
 ```
-nodedr-restaurant-pos/
+orderrestro/
 ├── apps/
 │   ├── backend/        # NestJS API — REST (versioned /api/v1), Swagger, Socket.IO gateways
 │   └── web/             # Next.js — back-office, POS, KDS, public QR-ordering site (route groups)
@@ -184,7 +186,7 @@ nodedr-restaurant-pos/
 - ESC/POS USB printing: kernel-driver detach + usblp char-device-first
   transport (`/dev/usb/lp0`) as the primary path, libusb class-7 as
   fallback only.
-- Currency/tax rounding discipline: round2 + `set`, never DB `increment`,
-  on any running balance.
+- Money rounding: round to 2 places, then change the balance with a database
+  `increment`/`decrement` (the columns are `Decimal`, points are whole numbers).
 - Docker Compose service-split (only the component needing device
   passthrough gets elevated privileges).

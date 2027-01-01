@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { updateSchemaOf } from "./partial";
 
 export const orderTypeSchema = z.enum([
   "DINE_IN",
@@ -61,6 +62,8 @@ export const cartItemSchema = z.object({
   portion: z.enum(["HALF", "FULL", "CUSTOM"]).optional(),
   customPrice: z.number().nonnegative().max(1_000_000).optional(),
   customLabel: z.string().trim().max(40).optional(),
+  // Pour size of a drink; the server takes its price and stock quantity.
+  servingId: z.string().min(1).max(64).optional(),
   // Per-diner assignment (#203, staff POS only): seat number and a
   // staff-entered allergy/dietary note for that diner. Free text entered
   // by staff — never inferred from menu allergen data.
@@ -118,7 +121,7 @@ export const deliveryZoneSchema = z.object({
   isActive: z.boolean().default(true),
 });
 export type DeliveryZoneDto = z.infer<typeof deliveryZoneSchema>;
-export const deliveryZoneUpdateSchema = deliveryZoneSchema.partial();
+export const deliveryZoneUpdateSchema = updateSchemaOf(deliveryZoneSchema);
 export type DeliveryZoneUpdateDto = z.infer<typeof deliveryZoneUpdateSchema>;
 
 export const assignDriverSchema = z.object({ driverId: z.string().min(1), reason: z.string().max(200).optional() });
@@ -161,6 +164,7 @@ export const publicCartItemSchema = cartItemSchema
     portion: true,
     customPrice: true,
     customLabel: true,
+    servingId: true,
   })
   .extend({
     menuItemId: z.string().min(1).max(64),
@@ -352,11 +356,11 @@ export const cancelOrderSchema = z.object({
 });
 export type CancelOrderDto = z.infer<typeof cancelOrderSchema>;
 
-// Forward moves only. Declining a ticket goes through rejectKotSchema and
-// withdrawing an order through cancelOrderSchema, so neither can be reached by
-// sending an arbitrary status here.
+// Forward moves, plus putting a new ticket on hold. Declining a ticket goes
+// through rejectKotSchema and withdrawing an order through cancelOrderSchema,
+// so neither can be reached by sending an arbitrary status here.
 export const kotItemStatusUpdateSchema = z.object({
-  status: z.enum(["ACCEPTED", "PREPARING", "READY", "SERVED"]),
+  status: z.enum(["HELD", "ACCEPTED", "PREPARING", "READY", "SERVED"]),
 });
 export type KotItemStatusUpdateDto = z.infer<typeof kotItemStatusUpdateSchema>;
 

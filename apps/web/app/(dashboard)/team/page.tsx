@@ -2,6 +2,7 @@
 
 import { useStaffFormat, type StaffFormat } from "@/hooks/use-staff-format";
 import { useI18n } from "@/lib/i18n/context";
+import { hasPermission, useCurrentUser } from "@/hooks/use-auth";
 import { useSearchParams } from "next/navigation";
 import { StatusNote, useNoteToast } from "@/components/ui/status-note";
 import { AdjustLineDialog, PayRunDialog, SlipButton } from "@/components/team/payroll-dialogs";
@@ -22,12 +23,13 @@ import {
   useShifts,
 } from "@/hooks/use-hr";
 import { ApiError } from "@/lib/api";
+import { addDays, localDate } from "@/lib/report-dates";
 import { cn } from "@/lib/utils";
 
-const iso = (d: Date) => d.toISOString().slice(0, 10);
-const addDays = (d: Date, n: number) => new Date(d.getTime() + n * 86_400_000);
 const errMsg = (e: unknown, fallback: string) => (e instanceof ApiError ? e.message : fallback);
 const fmtDate = (fmt: StaffFormat, s: string) => new Date(s).toLocaleDateString(fmt.localeTag, { day: "numeric", month: "short" });
+// For values that are a calendar day, not a moment: showing them in local time moves them to the day before.
+const fmtDay = (fmt: StaffFormat, s: string) => new Date(s).toLocaleDateString(fmt.localeTag, { day: "numeric", month: "short", timeZone: "UTC" });
 const fmtTime = (fmt: StaffFormat, s: string) => new Date(s).toLocaleTimeString(fmt.localeTag, { hour: "2-digit", minute: "2-digit" });
 const TABS = ["schedule", "leave", "payroll", "performance"] as const;
 type Tab = (typeof TABS)[number];
@@ -35,12 +37,12 @@ type Tab = (typeof TABS)[number];
 function Schedule({ branchId }: { branchId: string | null }) {
   const fmt = useStaffFormat();
   const { t } = useI18n();
-  const [from, setFrom] = useState(() => iso(new Date()));
-  const to = iso(addDays(new Date(from), 6));
+  const [from, setFrom] = useState(() => localDate(new Date()));
+  const to = addDays(from, 6);
   const { data: shifts, isLoading } = useShifts(branchId, from, to);
   const { data: staff } = usePay(branchId);
   const { addShift, deleteShift } = useHrActions(branchId);
-  const [form, setForm] = useState({ userId: "", date: iso(new Date()), start: "09:00", end: "17:00" });
+  const [form, setForm] = useState({ userId: "", date: localDate(new Date()), start: "09:00", end: "17:00" });
 
   const submit = () => {
     if (!form.userId) return toast.error(t("Pick a staff member"));
@@ -76,9 +78,9 @@ function Schedule({ branchId }: { branchId: string | null }) {
         <Button onClick={submit} disabled={addShift.isPending}>{t("Add shift")}</Button>
       </Card>
       <div className="flex items-center gap-2 text-sm">
-        <Button size="sm" variant="outline" onClick={() => setFrom(iso(addDays(new Date(from), -7)))}>{t("← Prev")}</Button>
-        <span className="text-muted-foreground">{fmtDate(fmt, from)} – {fmtDate(fmt, to)}</span>
-        <Button size="sm" variant="outline" onClick={() => setFrom(iso(addDays(new Date(from), 7)))}>{t("Next →")}</Button>
+        <Button size="sm" variant="outline" onClick={() => setFrom(addDays(from, -7))}>{t("← Prev")}</Button>
+        <span className="text-muted-foreground">{fmtDay(fmt, from)} – {fmtDay(fmt, to)}</span>
+        <Button size="sm" variant="outline" onClick={() => setFrom(addDays(from, 7))}>{t("Next →")}</Button>
       </div>
       <Card className="flex flex-col divide-y divide-border p-2">
         {isLoading ? (
@@ -118,7 +120,7 @@ function Leave({ branchId }: { branchId: string | null }) {
                 {l.user?.name} · {fmt.code(l.type)}
               </p>
               <p className="text-xs text-muted-foreground">
-                {fmtDate(fmt, l.startDate)} – {fmtDate(fmt, l.endDate)}
+                {fmtDay(fmt, l.startDate)} – {fmtDay(fmt, l.endDate)}
                 {l.reason && ` · ${l.reason}`}
               </p>
             </div>
@@ -157,7 +159,7 @@ function RunDetail({ branchId, id }: { branchId: string | null; id: string }) {
   return (
     <Card className="flex flex-col gap-3 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-sm font-medium text-foreground">{t("{fmtDate} – {fmtDate2} · {code} · tip pool {currency}", { fmtDate: fmtDate(fmt, data.periodStart), fmtDate2: fmtDate(fmt, data.periodEnd), code: fmt.code(data.status), currency: fmt.currency(data.tipPool) })}{data.status === "PAID" && data.paidAt
+        <p className="text-sm font-medium text-foreground">{t("{fmtDate} – {fmtDate2} · {code} · tip pool {currency}", { fmtDate: fmtDay(fmt, data.periodStart), fmtDate2: fmtDay(fmt, data.periodEnd), code: fmt.code(data.status), currency: fmt.currency(data.tipPool) })}{data.status === "PAID" && data.paidAt
             ? t(" · paid {fmtDate}{value}", { fmtDate: fmtDate(fmt, data.paidAt), value: data.paymentMethod ? t(" by {code}", { code: fmt.code(data.paymentMethod) }) : "" })
             : ""}
         </p>
@@ -226,9 +228,9 @@ function Payroll({ branchId }: { branchId: string | null }) {
   const { setPay, createRun } = useHrActions(branchId);
   const [period, setPeriod] = useState(() => {
     const now = new Date();
-    const first = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
-    const last = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0));
-    return { start: iso(first), end: iso(last) };
+    const first = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const last = new Date(now.getFullYear(), now.getMonth(), 0);
+    return { start: localDate(first), end: localDate(last) };
   });
   const [open, setOpen] = useState<string | null>(null);
   const [draft, setDraft] = useState<Record<string, { payType: "MONTHLY" | "HOURLY"; rate: string; ot: string; mult: string; grace: string; absent: boolean }>>({});
@@ -317,7 +319,7 @@ function Payroll({ branchId }: { branchId: string | null }) {
             onClick={() => setOpen(open === r.id ? null : r.id)}
             className="flex items-center justify-between rounded-xl border border-border px-4 py-3 text-left text-sm hover:bg-secondary"
           >
-            <span>{fmtDate(fmt, r.periodStart)} – {fmtDate(fmt, r.periodEnd)} · {fmt.code(r.status)}</span>
+            <span>{fmtDay(fmt, r.periodStart)} – {fmtDay(fmt, r.periodEnd)} · {fmt.code(r.status)}</span>
             <span className="font-medium">{fmt.currency(r.totalNet)}</span>
           </button>
           {open === r.id && <RunDetail branchId={branchId} id={r.id} />}
@@ -330,7 +332,7 @@ function Payroll({ branchId }: { branchId: string | null }) {
 function Performance({ branchId }: { branchId: string | null }) {
   const fmt = useStaffFormat();
   const { t } = useI18n();
-  const [range, setRange] = useState(() => ({ from: iso(addDays(new Date(), -29)), to: iso(new Date()) }));
+  const [range, setRange] = useState(() => ({ from: addDays(localDate(new Date()), -29), to: localDate(new Date()) }));
   const { data, isLoading } = usePerformance(branchId, range.from, range.to);
   return (
     <div className="flex flex-col gap-4">
@@ -369,10 +371,14 @@ function TeamView() {
   const { t: translate } = useI18n();
   const { branchId } = useBranch();
   const params = useSearchParams();
+  const { data: me } = useCurrentUser();
+  // Pay is its own permission: schedule editors must not see salaries.
+  const tabs = TABS.filter((x) => x !== "payroll" || hasPermission(me?.user, "payroll.manage"));
   const [tab, setTab] = useState<Tab>(() => {
     const t = params.get("tab");
     return TABS.find((x) => x === t) ?? "schedule";
   });
+  const activeTab = tabs.includes(tab) ? tab : "schedule";
   return (
     <div className="flex flex-col gap-6">
       <div>
@@ -380,24 +386,24 @@ function TeamView() {
         <p className="text-sm text-muted-foreground">{translate("Schedules, leave, payroll and performance")}</p>
       </div>
       <div className="flex flex-wrap gap-2">
-        {TABS.map((t) => (
+        {tabs.map((t) => (
           <button
             key={t}
             type="button"
             onClick={() => setTab(t)}
             className={cn(
               "rounded-full border px-3.5 py-1 text-xs capitalize transition-colors",
-              tab === t ? "border-primary bg-primary text-primary-foreground" : "border-border text-muted-foreground hover:bg-secondary",
+              activeTab === t ? "border-primary bg-primary text-primary-foreground" : "border-border text-muted-foreground hover:bg-secondary",
             )}
           >
             {translate(t)}
           </button>
         ))}
       </div>
-      {tab === "schedule" && <Schedule branchId={branchId} />}
-      {tab === "leave" && <Leave branchId={branchId} />}
-      {tab === "payroll" && <Payroll branchId={branchId} />}
-      {tab === "performance" && <Performance branchId={branchId} />}
+      {activeTab === "schedule" && <Schedule branchId={branchId} />}
+      {activeTab === "leave" && <Leave branchId={branchId} />}
+      {activeTab === "payroll" && <Payroll branchId={branchId} />}
+      {activeTab === "performance" && <Performance branchId={branchId} />}
     </div>
   );
 }

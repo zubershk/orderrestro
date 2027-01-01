@@ -13,6 +13,7 @@ import {
   type TaxRegime,
 } from "@nodedr-restaurant/types";
 import { KioskCard } from "@/components/settings/kiosk-card";
+import { BusinessTypeCard } from "@/components/settings/business-type-card";
 import { KitchenTicketsCard } from "@/components/settings/kitchen-tickets-card";
 import { MobileAppCard } from "@/components/settings/mobile-app-card";
 import { PrinterDiagnosticsCard } from "@/components/settings/printer-diagnostics-card";
@@ -22,6 +23,9 @@ import { SettingsTabs } from "@/components/settings/settings-tabs";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { selectClass } from "@/components/inventory/production-entry-dialog";
+import { countryOptions } from "@/lib/countries";
+import { dialCode } from "../../../../../mobile/www/pos/lib/region-currency.js";
 import { Label } from "@/components/ui/label";
 import { StatusNote, useNoteToast } from "@/components/ui/status-note";
 import {
@@ -78,6 +82,7 @@ export default function SettingsPage() {
 
       {data && <OnlineOrdersCard key={data.branch.id} branchId={branchId} branch={data.branch} />}
 
+      {data && <BusinessTypeCard branchId={branchId} branch={data.branch} />}
       {data && <KitchenTicketsCard key={`kitchen-${data.branch.id}`} branchId={branchId} branch={data.branch} />}
 
       {data && <KioskCard key={`kiosk-${data.branch.id}`} branchId={branchId} branch={data.branch} />}
@@ -186,7 +191,7 @@ function GeneralSettingsForm({
   branch: BranchSettings;
   branchId: string | null;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [name, setName] = useState(restaurant.name);
   const [legalName, setLegalName] = useState(restaurant.legalName ?? "");
   const [logoUrl, setLogoUrl] = useState<string | null>(restaurant.logoUrl);
@@ -707,13 +712,11 @@ function GeneralSettingsForm({
           <p className="text-xs text-muted-foreground">{t("{exampleRates} — set the exact rate per menu item under Menu.", { exampleRates: preset.exampleRates })}</p>
           <div className="grid grid-cols-2 gap-4">
             <div className="flex flex-col gap-2">
-              <Label htmlFor="b-country">{t("Country code")}</Label>
-              <Input
-                id="b-country"
-                value={country}
-                onChange={(e) => setCountry(e.target.value.toUpperCase())}
-                maxLength={2}
-              />
+              <Label htmlFor="b-country">{t("signup.country")}</Label>
+              <select id="b-country" className={selectClass} value={country} onChange={(e) => setCountry(e.target.value)}>
+                <option value="">{t("signup.chooseCountry")}</option>
+                {countryOptions(locale).map(({ code, name }) => <option key={code} value={code}>{`${name} ${dialCode(code)}`.trim()}</option>)}
+              </select>
             </div>
             <div className="flex flex-col gap-2">
               <Label htmlFor="b-tax-id">{TAX_REGIME_PRESETS[taxRegime].taxIdLabel}</Label>
@@ -766,11 +769,11 @@ function GeneralSettingsForm({
 
       <p className="text-xs text-muted-foreground">{t("OrderRestro is free software under the GNU AGPL-3.0. The source code of the version you are using is available to every user of this service at")} <a
           className="underline"
-          href="https://github.com/Raktim94/nodedr-restaurant-pos"
+          href="https://github.com/Raktim94/orderrestro"
           target="_blank"
           rel="noopener noreferrer"
         >
-          github.com/Raktim94/nodedr-restaurant-pos
+          github.com/Raktim94/orderrestro
         </a>
         .
       </p>
